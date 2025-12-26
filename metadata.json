@@ -1,0 +1,5 @@
+{
+  "name": "DeepAmph-Lite",
+  "description": "A retro-inspired 2D sandbox survival game featuring procedural generation, mining, crafting, and an AI-powered Guide NPC powered by Google Gemini.",
+  "requestFramePermissions": []
+}
