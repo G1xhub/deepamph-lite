@@ -71,7 +71,12 @@ export const computeVisibleLightMap = (
                  if (!world.layers[traceY]) break;
                  const b = world.layers[traceY][wx];
                  const w = world.wallLayer[traceY][wx];
-                 if (isSolid(b) || w !== BlockType.AIR) {
+                 // Trees don't fully block sunlight (light-permeable)
+                 const isTree = b === BlockType.OAK_LOG || b === BlockType.PINE_LOG || 
+                               b === BlockType.BEECH_LOG || b === BlockType.JUNGLE_LOG ||
+                               b === BlockType.OAK_LEAVES || b === BlockType.PINE_LEAVES ||
+                               b === BlockType.BEECH_LEAVES || b === BlockType.JUNGLE_LEAVES;
+                 if ((isSolid(b) && !isTree) || (w !== BlockType.AIR && !isTree)) {
                      sunlightBlocked = true;
                      break;
                  }
@@ -90,6 +95,12 @@ export const computeVisibleLightMap = (
             const wall = world.wallLayer[wy][wx];
             const isBlockSolid = isSolid(block);
             const hasWall = wall !== BlockType.AIR;
+            
+            // Trees are slightly light-permeable (let some light through)
+            const isTree = block === BlockType.OAK_LOG || block === BlockType.PINE_LOG || 
+                          block === BlockType.BEECH_LOG || block === BlockType.JUNGLE_LOG ||
+                          block === BlockType.OAK_LEAVES || block === BlockType.PINE_LEAVES ||
+                          block === BlockType.BEECH_LEAVES || block === BlockType.JUNGLE_LEAVES;
 
             // Apply Sunlight
             if (!sunlightBlocked) {
@@ -97,7 +108,11 @@ export const computeVisibleLightMap = (
                 lightMap[index] = Math.max(lightMap[index], skyBrightness);
                 queue.push(index);
                 
-                if (isBlockSolid || hasWall) {
+                // Trees let some light through (reduced blocking)
+                if (isTree) {
+                    // Trees reduce light but don't fully block it
+                    sunlightBlocked = false; // Continue sunlight, but with reduced intensity
+                } else if (isBlockSolid || hasWall) {
                     sunlightBlocked = true;
                 }
             }
@@ -142,7 +157,15 @@ export const computeVisibleLightMap = (
                 
                 const nBlock = world.layers[nWy][nWx];
                 
-                const decay = isSolid(nBlock) ? LIGHT_DECAY_SOLID : LIGHT_DECAY_AIR;
+                // Trees are slightly light-permeable (use reduced decay)
+                const isTree = nBlock === BlockType.OAK_LOG || nBlock === BlockType.PINE_LOG || 
+                              nBlock === BlockType.BEECH_LOG || nBlock === BlockType.JUNGLE_LOG ||
+                              nBlock === BlockType.OAK_LEAVES || nBlock === BlockType.PINE_LEAVES ||
+                              nBlock === BlockType.BEECH_LEAVES || nBlock === BlockType.JUNGLE_LEAVES;
+                
+                // Trees use a middle ground between air and solid decay
+                const treeDecay = (LIGHT_DECAY_AIR + LIGHT_DECAY_SOLID) / 2;
+                const decay = isTree ? treeDecay : (isSolid(nBlock) ? LIGHT_DECAY_SOLID : LIGHT_DECAY_AIR);
                 const newLight = lightLevel - decay;
 
                 if (newLight > lightMap[n.idx]) {

@@ -1,20 +1,34 @@
 
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, Suspense, lazy } from 'react';
 import { GameCanvas } from './components/GameCanvas';
-import { Inventory } from './components/Inventory';
-import { CraftingMenu } from './components/CraftingMenu';
-import { SkillMenu } from './components/SkillMenu';
-import { CharacterMenu } from './components/CharacterMenu';
-import { QuestMenu } from './components/QuestMenu';
-import { GuideModal } from './components/GuideModal';
 import { DraggableWindow } from './components/DraggableWindow';
 import { ItemIcon } from './components/ItemIcon';
-import { Player, World, AppSettings } from './types';
-import { MessageSquare, Map as MapIcon, Settings, Save, RefreshCw, X, Brain, Menu, Hammer, Box, Shield, Scroll, Download, Upload } from 'lucide-react';
-import { SAVE_KEY, BLOCK_COLORS, HOTBAR_SIZE, TUTORIAL_QUESTS } from './constants';
+import { Player, World, AppSettings, FurnaceState, NPC, EnchantingState, Achievement } from './types';
+import { MessageSquare, Map as MapIcon, Settings, Save, RefreshCw, X, Brain, Menu, Hammer, Box, Shield, Scroll, Download, Upload, Flame, Sparkles, Trophy, Target } from 'lucide-react';
+import { SAVE_KEY, BLOCK_COLORS, HOTBAR_SIZE, TUTORIAL_QUESTS, EXPLORATION_QUESTS, BOUNTY_QUESTS, generateDailyQuests, getItemDef } from './constants';
+import { BlockType, ItemType } from './types';
 import { setGlobalVolume, setMusicVolume, playSound } from './utils/sound';
 
-type WindowType = 'inventory' | 'crafting' | 'skills' | 'character' | 'quests';
+// Lazy load UI components for better initial load performance
+const Inventory = lazy(() => import('./components/Inventory').then(m => ({ default: m.Inventory })));
+const CraftingMenu = lazy(() => import('./components/CraftingMenu').then(m => ({ default: m.CraftingMenu })));
+const SkillMenu = lazy(() => import('./components/SkillMenu').then(m => ({ default: m.SkillMenu })));
+const CharacterMenu = lazy(() => import('./components/CharacterMenu').then(m => ({ default: m.CharacterMenu })));
+const QuestMenu = lazy(() => import('./components/QuestMenu').then(m => ({ default: m.QuestMenu })));
+const GuideModal = lazy(() => import('./components/GuideModal').then(m => ({ default: m.GuideModal })));
+const FurnaceMenu = lazy(() => import('./components/FurnaceMenu').then(m => ({ default: m.FurnaceMenu })));
+const NPCDialog = lazy(() => import('./components/NPCDialog').then(m => ({ default: m.NPCDialog })));
+const EnchantingMenu = lazy(() => import('./components/EnchantingMenu').then(m => ({ default: m.EnchantingMenu })));
+const MiniGameModal = lazy(() => import('./components/MiniGameModal').then(m => ({ default: m.MiniGameModal })));
+
+// Loading fallback component
+const LoadingFallback = () => (
+    <div className="flex items-center justify-center p-4 text-gray-400">
+        <div className="animate-pulse">Loading...</div>
+    </div>
+);
+
+type WindowType = 'inventory' | 'crafting' | 'skills' | 'character' | 'quests' | 'achievements';
 
 const App: React.FC = () => {
   const [playerState, setPlayerState] = useState<Player | null>(null);
@@ -25,10 +39,11 @@ const App: React.FC = () => {
       crafting: false,
       skills: false,
       character: false,
-      quests: false
+      quests: false,
+      achievements: false
   });
 
-  const [windowOrder, setWindowOrder] = useState<WindowType[]>(['inventory', 'crafting', 'skills', 'character', 'quests']);
+  const [windowOrder, setWindowOrder] = useState<WindowType[]>(['inventory', 'crafting', 'skills', 'character', 'quests', 'achievements']);
 
   const [isGuideOpen, setIsGuideOpen] = useState(false);
   const [showFullMap, setShowFullMap] = useState(false);
@@ -36,6 +51,13 @@ const App: React.FC = () => {
   const [isSaveLoadOpen, setIsSaveLoadOpen] = useState(false);
   const [isSystemMenuOpen, setIsSystemMenuOpen] = useState(false);
   const [showLevelUpNotification, setShowLevelUpNotification] = useState(false);
+  const [furnaceState, setFurnaceState] = useState<FurnaceState | null>(null);
+  const [selectedNPC, setSelectedNPC] = useState<NPC | null>(null);
+  const [enchantingState, setEnchantingState] = useState<EnchantingState | null>(null);
+  const [miniGameModal, setMiniGameModal] = useState<{ isOpen: boolean; gameType: 'mining_challenge' | 'fishing_challenge' | 'boss_event' | null }>({
+    isOpen: false,
+    gameType: null
+  });
   
   const [settings, setSettings] = useState<AppSettings>({
       showMiniMap: true,
@@ -47,6 +69,8 @@ const App: React.FC = () => {
   const worldRef = useRef<World | undefined>(undefined);
   const playerRef = useRef<Player | undefined>(undefined);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const furnacesRef = useRef<Map<string, FurnaceState>>(new Map());
+  const enchantingTablesRef = useRef<Map<string, EnchantingState>>(new Map());
 
   const toggleWindow = (type: WindowType) => {
       setOpenWindows(prev => {
@@ -95,6 +119,14 @@ const App: React.FC = () => {
   }, []);
 
   const handlePlayerUpdate = useCallback((player: Player) => {
+    // IMPORTANT: Preserve current position from playerRef to prevent position jumps
+    if (playerRef.current && Number.isFinite(playerRef.current.x) && Number.isFinite(playerRef.current.y)) {
+        player.x = playerRef.current.x;
+        player.y = playerRef.current.y;
+        player.vx = playerRef.current.vx;
+        player.vy = playerRef.current.vy;
+    }
+    
     // Sanitization: Never accept NaN values from the engine
     if (!Number.isFinite(player.x) || !Number.isFinite(player.y)) {
         return; 
@@ -122,6 +154,20 @@ const App: React.FC = () => {
     // Ensure quest objects exist
     if (!player.questProgress) player.questProgress = {};
     if (!player.completedQuestIds) player.completedQuestIds = [];
+    // Ensure inventory upgrades exist
+    if (!player.inventoryUpgrades) {
+      player.inventoryUpgrades = {
+        backpackLevel: 0,
+        hotbarSize: 9,
+        autoSortEnabled: false,
+        searchFilter: ''
+      };
+    }
+    // Ensure magic system exists
+    if (player.mana === undefined) player.mana = 50;
+    if (player.maxMana === undefined) player.maxMana = 50;
+    if (player.selectedSpell === undefined) player.selectedSpell = 0;
+    if (!player.spells) player.spells = [];
 
     if (playerRef.current) {
         Object.assign(playerRef.current, player);
@@ -130,16 +176,36 @@ const App: React.FC = () => {
     setPlayerState({ ...player });
   }, []);
 
-  const handleQuestProgress = useCallback((type: 'gather' | 'craft' | 'build' | 'kill', id: number | string, amount: number) => {
+  const handleQuestProgress = useCallback((type: 'gather' | 'craft' | 'build' | 'kill' | 'explore' | 'trade' | 'complete_dungeon' | 'reach_level', id: number | string, amount: number) => {
       if (!playerRef.current) return;
       
       const p = playerRef.current;
       let updated = false;
 
-      TUTORIAL_QUESTS.forEach(quest => {
+      const allQuests = [
+          ...TUTORIAL_QUESTS,
+          ...EXPLORATION_QUESTS,
+          ...BOUNTY_QUESTS,
+          ...generateDailyQuests()
+      ];
+
+      allQuests.forEach(quest => {
           if (p.completedQuestIds.includes(quest.id)) return;
           if (quest.type !== type) return;
-          if (quest.targetId !== id) return;
+          
+          // Handle different quest types
+          let matches = false;
+          if (quest.type === 'gather' || quest.type === 'craft' || quest.type === 'build') {
+              matches = quest.targetId === id;
+          } else if (quest.type === 'kill') {
+              matches = !quest.targetId || quest.targetId === id || quest.targetId === 'boss' && (id === 'boss_slime' || id === 'boss_golem');
+          } else if (quest.type === 'explore') {
+              matches = quest.targetId === id || quest.targetId === String(id);
+          } else {
+              matches = true; // For quests without specific targetId
+          }
+
+          if (!matches) return;
 
           const current = p.questProgress[quest.id] || 0;
           if (current < quest.targetCount) {
@@ -150,9 +216,45 @@ const App: React.FC = () => {
               if (p.questProgress[quest.id] >= quest.targetCount) {
                   p.completedQuestIds.push(quest.id);
                   p.wisdomShards += quest.rewardShards;
-                  playSound('levelup'); // Reuse sound for reward
-                  // Optionally trigger a notification
-                  // alert(`Quest Complete: ${quest.title}\nReward: +${quest.rewardShards} Shards`);
+                  
+                  // Add reward items
+                  if (quest.rewardItems) {
+                      quest.rewardItems.forEach(rewardItem => {
+                          const itemDef = getItemDef(rewardItem.id);
+                          let added = false;
+                          for (let i = 0; i < p.inventory.length; i++) {
+                              if (p.inventory[i].id === rewardItem.id) {
+                                  p.inventory[i].count += rewardItem.count;
+                                  added = true;
+                                  break;
+                              }
+                          }
+                          if (!added) {
+                              const emptyIndex = p.inventory.findIndex(i => i.count === 0);
+                              if (emptyIndex !== -1) {
+                                  p.inventory[emptyIndex] = {
+                                      ...itemDef,
+                                      id: rewardItem.id,
+                                      count: rewardItem.count,
+                                      type: itemDef.type || ItemType.MATERIAL
+                                  };
+                              }
+                          }
+                      });
+                  }
+                  
+                  playSound('levelup');
+                  
+                  // Check if there's a next quest in chain
+                  const nextQuest = allQuests.find(q => {
+                      const prevQuest = allQuests.find(prev => prev.questChain === q.id);
+                      return prevQuest?.id === quest.id;
+                  });
+                  
+                  if (nextQuest) {
+                      // Auto-start next quest in chain
+                      p.questProgress[nextQuest.id] = 0;
+                  }
               }
           }
       });
@@ -264,6 +366,11 @@ const App: React.FC = () => {
       
       if (!parsed.player.questProgress) parsed.player.questProgress = {};
       if (!parsed.player.completedQuestIds) parsed.player.completedQuestIds = [];
+      
+      if (parsed.player.mana === undefined) parsed.player.mana = 50;
+      if (parsed.player.maxMana === undefined) parsed.player.maxMana = 50;
+      if (parsed.player.selectedSpell === undefined) parsed.player.selectedSpell = 0;
+      if (!parsed.player.spells) parsed.player.spells = [];
 
       setPlayerState({...parsed.player});
       setIsSaveLoadOpen(false);
@@ -293,7 +400,102 @@ const App: React.FC = () => {
       }
   };
 
-  const isPaused = Object.values(openWindows).some(v => v) || isGuideOpen || isSettingsOpen || isSaveLoadOpen;
+  const handleNPCInteract = useCallback((npc: NPC) => {
+    setSelectedNPC(npc);
+  }, []);
+
+  const handleEnchantingInteract = useCallback((x: number, y: number) => {
+    const key = `${x},${y}`;
+    let state = enchantingTablesRef.current.get(key);
+    
+    if (!state) {
+      state = {
+        item: null,
+        selectedEnchantment: null,
+        x,
+        y
+      };
+      enchantingTablesRef.current.set(key, state);
+    }
+    
+    setEnchantingState(state);
+  }, []);
+
+  const handleEnchantingUpdate = useCallback((state: EnchantingState) => {
+    const key = `${state.x},${state.y}`;
+    enchantingTablesRef.current.set(key, state);
+    setEnchantingState(state);
+  }, []);
+
+  const handleAchievementUnlocked = useCallback((achievements: Achievement[]) => {
+    achievements.forEach(achievement => {
+      // Add reward to player
+      if (achievement.reward) {
+        const newPlayer = { ...playerState };
+        if (achievement.reward.wisdomShards) {
+          newPlayer.wisdomShards = (newPlayer.wisdomShards || 0) + achievement.reward.wisdomShards;
+        }
+        if (achievement.reward.itemId && achievement.reward.itemCount) {
+          // Add item to inventory
+          const itemDef = getItemDef(achievement.reward.itemId);
+          let added = false;
+          for (let i = 0; i < newPlayer.inventory.length; i++) {
+            if (newPlayer.inventory[i].id === achievement.reward.itemId) {
+              newPlayer.inventory[i].count += achievement.reward.itemCount;
+              added = true;
+              break;
+            }
+          }
+          if (!added) {
+            const emptyIndex = newPlayer.inventory.findIndex(i => i.count === 0);
+            if (emptyIndex !== -1) {
+              newPlayer.inventory[emptyIndex] = {
+                ...itemDef,
+                id: achievement.reward.itemId,
+                count: achievement.reward.itemCount,
+                type: itemDef.type || ItemType.MATERIAL
+              };
+            }
+          }
+        }
+        handlePlayerUpdate(newPlayer);
+      }
+    });
+    
+    // Show notification
+    setShowAchievementNotification(true);
+    setLatestAchievements(achievements);
+    setTimeout(() => setShowAchievementNotification(false), 5000);
+  }, [playerState, handlePlayerUpdate]);
+
+  const handleFurnaceInteract = useCallback((x: number, y: number) => {
+    const key = `${x},${y}`;
+    let state = furnacesRef.current.get(key);
+    
+    if (!state) {
+      state = {
+        input: null,
+        fuel: null,
+        output: null,
+        progress: 0,
+        fuelRemaining: 0,
+        isActive: false,
+        x,
+        y
+      };
+      furnacesRef.current.set(key, state);
+    }
+    
+    setFurnaceState(state);
+  }, []);
+
+  const handleFurnaceUpdate = useCallback((state: FurnaceState) => {
+    const key = `${state.x},${state.y}`;
+    furnacesRef.current.set(key, state);
+    setFurnaceState(state);
+  }, []);
+
+  const isPaused = Object.values(openWindows).some(v => v) || isGuideOpen || isSettingsOpen || isSaveLoadOpen || furnaceState !== null || selectedNPC !== null || enchantingState !== null;
 
   // Find current active quest for HUD
   const activeQuest = TUTORIAL_QUESTS.find(q => playerState && !playerState.completedQuestIds.includes(q.id));
@@ -304,6 +506,9 @@ const App: React.FC = () => {
         onInventoryUpdate={handlePlayerUpdate} 
         onLevelUp={handleLevelUp}
         onQuestProgress={handleQuestProgress}
+        onFurnaceInteract={handleFurnaceInteract}
+        onNPCInteract={handleNPCInteract}
+        onEnchantingInteract={handleEnchantingInteract}
         worldRef={worldRef}
         playerRef={playerRef}
         isPaused={isPaused}
@@ -338,6 +543,16 @@ const App: React.FC = () => {
                  </div>
             </div>
 
+            <div className="text-blue-400 mt-1 flex items-center gap-2 text-xs">
+                 <span>MP: {Math.floor(playerState.mana || 0)}/{playerState.maxMana || 50}</span>
+                 <div className="w-24 h-2 bg-gray-800 border border-gray-600 relative">
+                     <div 
+                        className="h-full bg-blue-500" 
+                        style={{ width: `${((playerState.mana || 0) / (playerState.maxMana || 50)) * 100}%` }} 
+                     />
+                 </div>
+            </div>
+
             {/* Current Quest HUD */}
             {activeQuest && (
                 <div className="mt-4 bg-black/50 p-2 rounded border border-gray-600 max-w-[200px]">
@@ -351,6 +566,26 @@ const App: React.FC = () => {
                     </div>
                     <div className="text-[9px] text-right text-gray-400">
                         {playerState.questProgress[activeQuest.id] || 0} / {activeQuest.targetCount}
+                    </div>
+                </div>
+            )}
+
+            {/* Boss Health Bar */}
+            {worldRef.current?.bosses && worldRef.current.bosses.length > 0 && worldRef.current.bosses[0] && (
+                <div className="mt-4 bg-red-900/80 p-3 rounded border-2 border-red-600 max-w-[250px]">
+                    <div className="text-xs text-red-300 mb-1 font-bold">BOSS</div>
+                    <div className="text-[10px] text-white mb-2">
+                        {worldRef.current.bosses[0].type === 'cave_guardian' ? 'Cave Guardian' : 
+                         worldRef.current.bosses[0].type === 'forest_king' ? 'Forest King' : 'Boss'}
+                    </div>
+                    <div className="w-full h-3 bg-gray-900 rounded-full border border-red-500">
+                        <div 
+                            className="h-full bg-red-600 transition-all" 
+                            style={{ width: `${(worldRef.current.bosses[0].life / worldRef.current.bosses[0].maxLife) * 100}%` }}
+                        />
+                    </div>
+                    <div className="text-[9px] text-right text-red-300 mt-1">
+                        {Math.ceil(worldRef.current.bosses[0].life)} / {worldRef.current.bosses[0].maxLife}
                     </div>
                 </div>
             )}
@@ -380,7 +615,7 @@ const App: React.FC = () => {
             ))}
           </div>
 
-          {/* WINDOWS */}
+          {/* WINDOWS - Lazy loaded with Suspense */}
           <DraggableWindow
             title="Backpack"
             isOpen={openWindows.inventory}
@@ -392,7 +627,9 @@ const App: React.FC = () => {
             headerColor="bg-[#4e342e]"
             borderColor="border-[#3e2723]"
           >
-             <Inventory player={playerState} onUpdatePlayer={handlePlayerUpdate} />
+             <Suspense fallback={<LoadingFallback />}>
+               <Inventory player={playerState} onUpdatePlayer={handlePlayerUpdate} />
+             </Suspense>
           </DraggableWindow>
 
           <DraggableWindow
@@ -406,7 +643,9 @@ const App: React.FC = () => {
             headerColor="bg-blue-800"
             borderColor="border-blue-600"
           >
-             <CraftingMenu player={playerState} onUpdatePlayer={handlePlayerUpdate} onQuestProgress={handleQuestProgress} />
+             <Suspense fallback={<LoadingFallback />}>
+               <CraftingMenu player={playerState} onUpdatePlayer={handlePlayerUpdate} onQuestProgress={handleQuestProgress} />
+             </Suspense>
           </DraggableWindow>
 
           <DraggableWindow
@@ -420,7 +659,9 @@ const App: React.FC = () => {
             headerColor="bg-purple-800"
             borderColor="border-purple-600"
           >
-             <SkillMenu player={playerState} onUpdatePlayer={handlePlayerUpdate} />
+             <Suspense fallback={<LoadingFallback />}>
+               <SkillMenu player={playerState} onUpdatePlayer={handlePlayerUpdate} />
+             </Suspense>
           </DraggableWindow>
 
           <DraggableWindow
@@ -434,7 +675,9 @@ const App: React.FC = () => {
             headerColor="bg-emerald-800"
             borderColor="border-emerald-600"
           >
-             <CharacterMenu player={playerState} onUpdatePlayer={handlePlayerUpdate} />
+             <Suspense fallback={<LoadingFallback />}>
+               <CharacterMenu player={playerState} onUpdatePlayer={handlePlayerUpdate} />
+             </Suspense>
           </DraggableWindow>
 
           <DraggableWindow
@@ -448,8 +691,59 @@ const App: React.FC = () => {
             headerColor="bg-[#5d4037]"
             borderColor="border-[#795548]"
           >
-             <QuestMenu player={playerState} />
+             <Suspense fallback={<LoadingFallback />}>
+               <QuestMenu player={playerState} />
+             </Suspense>
           </DraggableWindow>
+
+          {/* Furnace Menu */}
+          {furnaceState && playerState && (
+            <DraggableWindow
+              title="Furnace"
+              isOpen={true}
+              onClose={() => setFurnaceState(null)}
+              initialPosition={{ x: 500, y: 200 }}
+              zIndex={200}
+              onFocus={() => {}}
+              icon={<Flame size={16}/>}
+              headerColor="bg-orange-900"
+              borderColor="border-orange-600"
+            >
+              <Suspense fallback={<LoadingFallback />}>
+                <FurnaceMenu
+                  player={playerState}
+                  furnaceState={furnaceState}
+                  onUpdatePlayer={handlePlayerUpdate}
+                  onUpdateFurnace={handleFurnaceUpdate}
+                  onClose={() => setFurnaceState(null)}
+                />
+              </Suspense>
+            </DraggableWindow>
+          )}
+
+          {/* NPC Dialog */}
+          {selectedNPC && playerState && (
+            <DraggableWindow
+              title={`${selectedNPC.type.charAt(0).toUpperCase() + selectedNPC.type.slice(1)}`}
+              isOpen={true}
+              onClose={() => setSelectedNPC(null)}
+              initialPosition={{ x: 400, y: 200 }}
+              zIndex={200}
+              onFocus={() => {}}
+              icon={<MessageSquare size={16}/>}
+              headerColor="bg-blue-900"
+              borderColor="border-blue-600"
+            >
+              <Suspense fallback={<LoadingFallback />}>
+                <NPCDialog
+                  player={playerState}
+                  npc={selectedNPC}
+                  onUpdatePlayer={handlePlayerUpdate}
+                  onClose={() => setSelectedNPC(null)}
+                />
+              </Suspense>
+            </DraggableWindow>
+          )}
 
 
           {/* Level Up Notification */}
@@ -472,6 +766,19 @@ const App: React.FC = () => {
               </div>
           )}
 
+          {/* Mini-Game Modal */}
+          {playerState && (
+            <Suspense fallback={null}>
+              <MiniGameModal
+                isOpen={miniGameModal.isOpen}
+                onClose={() => setMiniGameModal({ isOpen: false, gameType: null })}
+                gameType={miniGameModal.gameType}
+                player={playerState}
+                onUpdatePlayer={handlePlayerUpdate}
+              />
+            </Suspense>
+          )}
+
           {/* Guide Button */}
           {!isPaused && (
             <button 
@@ -483,13 +790,15 @@ const App: React.FC = () => {
             </button>
           )}
 
-          {worldRef.current && (
-            <GuideModal 
-              isOpen={isGuideOpen} 
-              onClose={() => setIsGuideOpen(false)}
-              player={playerState}
-              world={worldRef.current}
-            />
+          {worldRef.current && isGuideOpen && (
+            <Suspense fallback={<LoadingFallback />}>
+              <GuideModal 
+                isOpen={isGuideOpen} 
+                onClose={() => setIsGuideOpen(false)}
+                player={playerState}
+                world={worldRef.current}
+              />
+            </Suspense>
           )}
 
           {/* SYSTEM MENU (Bottom Left) */}

@@ -18,11 +18,19 @@ import {
 import { generateWorld, placeTree } from '../utils/worldGen';
 import { computeVisibleLightMap, LightingContext } from '../utils/lighting';
 import { playSound, initAudio, startMusic } from '../utils/sound';
+// Performance optimization imports
+import { getCachedLighting, invalidateLightingCache } from './game/lightingCache';
+import { getMapImage, invalidateMapCache } from './game/mapCache';
+import { updateNPCs } from './game/entities';
+import { drawNPCs } from './game/renderers/NPCRenderer';
 
 interface GameCanvasProps {
   onInventoryUpdate: (player: Player) => void;
   onLevelUp: () => void;
   onQuestProgress: (type: 'gather' | 'build' | 'kill', id: number | string, amount: number) => void;
+  onFurnaceInteract?: (x: number, y: number) => void;
+  onNPCInteract?: (npc: NPC) => void;
+  onEnchantingInteract?: (x: number, y: number) => void;
   worldRef: React.MutableRefObject<World | undefined>;
   playerRef: React.MutableRefObject<Player | undefined>;
   isPaused: boolean;
@@ -39,7 +47,7 @@ interface Confetti {
     swayOffset: number;
 }
 
-export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLevelUp, onQuestProgress, worldRef, playerRef, isPaused, settings, showFullMap }) => {
+export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLevelUp, onQuestProgress, onAchievementUnlocked, onFurnaceInteract, onNPCInteract, onEnchantingInteract, worldRef, playerRef, isPaused, settings, showFullMap }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const requestRef = useRef<number | undefined>(undefined);
   
@@ -67,6 +75,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
 
   // Position Safety
   const lastValidPos = useRef<{x: number, y: number} | null>(null);
+
+  // Performance optimization: Frame counter for throttling
+  const frameCounter = useRef<number>(0);
 
   // Spawn Safety Helper
   const findSafeSpawn = (world: World) => {
@@ -130,7 +141,15 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                 brewing: 0
             },
             questProgress: {},
-            completedQuestIds: []
+            completedQuestIds: [],
+            mana: 50,
+            maxMana: 50,
+            selectedSpell: 0,
+            spells: [],
+            isFishing: false,
+            fishingTimer: 0,
+            fishingProgress: 0,
+            isTeleporting: false
         };
         onInventoryUpdate({...playerRef.current});
 
@@ -260,12 +279,13 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
           p.xpToNextLevel = Math.floor(p.xpToNextLevel * 1.2);
           p.maxHealth += 10;
           p.health = p.maxHealth;
-          p.wisdomShards += 3;
+          p.wisdomShards = (p.wisdomShards || 0) + 3;
           triggerConfetti();
           playSound('levelup');
           onLevelUp(); 
       }
-      if (!skipUpdate) onInventoryUpdate({...p});
+      // Always update to ensure XP bar and wisdom shards are synced
+      onInventoryUpdate({...p});
   };
 
   // Safe Block Getter
@@ -601,9 +621,57 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                     }
 
                     if (dist < range) {
+                        // Fishing Logic
+                        if (activeTool && activeTool.id === BlockType.FISHING_ROD && targetBlock === BlockType.WATER) {
+                            if (!player.isFishing) {
+                                // Start fishing
+                                player.isFishing = true;
+                                player.fishingTimer = 0;
+                                player.fishingProgress = 0;
+                            }
+                        }
+                        
                         if (mouse.current.leftDown) {
+                            // Stop fishing if moving
+                            if (player.isFishing) {
+                                player.isFishing = false;
+                                player.fishingTimer = 0;
+                                player.fishingProgress = 0;
+                            }
+                            
+                            // Boss Combat
+                            const hoveredBoss = world.bosses.find(b => 
+                                Math.abs(b.x - mouseWorldX) < 24 && Math.abs(b.y - mouseWorldY) < 24
+                            );
+                            
+                            if (hoveredBoss) {
+                                if (Date.now() - lastMineTime.current > 400) {
+                                    const damage = (activeTool?.damage || 1) + (player.attack || 0);
+                                    hoveredBoss.life -= damage;
+                                    
+                                    spawnFloatingText(hoveredBoss.x, hoveredBoss.y, `-${damage}`, '#ff0000');
+                                    spawnParticles(hoveredBoss.x, hoveredBoss.y, '#ff0000');
+                                    
+                                    if (hoveredBoss.life <= 0) {
+                                        world.bosses = world.bosses.filter(b => b !== hoveredBoss);
+                                        addXp(500, hoveredBoss.x, hoveredBoss.y);
+                                        // Boss Loot
+                                        if (hoveredBoss.type === 'cave_guardian') {
+                                            addToInventory(player, BlockType.DIAMOND, 5);
+                                            addToInventory(player, BlockType.PLATINUM_INGOT, 3);
+                                        } else if (hoveredBoss.type === 'forest_king') {
+                                            addToInventory(player, BlockType.DIAMOND, 3);
+                                            addToInventory(player, BlockType.PLATINUM_INGOT, 5);
+                                        }
+                                    }
+                                    
+                                    lastMineTime.current = Date.now();
+                                    lastSwingTime.current = Date.now();
+                                    playSound('build');
+                                }
+                            }
                             // Combat
-                            if (hoveredMob) {
+                            else if (hoveredMob) {
                                 if (Date.now() - lastMineTime.current > 400) {
                                     // Mob Hit Logic
                                     const damage = (activeTool?.damage || 1) + (player.attack || 0);
@@ -649,12 +717,32 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                                             lastMineTime.current = Date.now();
                                             lastSwingTime.current = Date.now();
 
+                                            // Invalidate caches when world changes
+                                            invalidateLightingCache();
+                                            invalidateMapCache();
+
                                             const doubleDrop = Math.random() < (player.skills?.miningLuck || 0) * 0.1;
                                             
                                             // Chest Loot Logic
-                                            if (block === BlockType.CHEST) {
-                                                handleLootDrop(BlockType.CHEST, mTileX * TILE_SIZE, mTileY * TILE_SIZE);
-                                                addToInventory(player, block, 1); // Also get the chest item
+                                            if (block === BlockType.CHEST || block === BlockType.DUNGEON_CHEST) {
+                                                // Dungeon chests have better loot
+                                                if (block === BlockType.DUNGEON_CHEST) {
+                                                    // Better loot table for dungeon chests
+                                                    const lootItems = [
+                                                        { id: BlockType.DIAMOND, count: 2 + Math.floor(Math.random() * 3) },
+                                                        { id: BlockType.PLATINUM_INGOT, count: 3 + Math.floor(Math.random() * 5) },
+                                                        { id: BlockType.GOLD_INGOT, count: 5 + Math.floor(Math.random() * 10) },
+                                                        { id: BlockType.LAPIS_LAZULI, count: 5 + Math.floor(Math.random() * 10) },
+                                                    ];
+                                                    lootItems.forEach(item => {
+                                                        if (Math.random() > 0.3) { // 70% chance for each item
+                                                            addToInventory(player, item.id, item.count);
+                                                        }
+                                                    });
+                                                } else {
+                                                    handleLootDrop(BlockType.CHEST, mTileX * TILE_SIZE, mTileY * TILE_SIZE);
+                                                }
+                                                addToInventory(player, BlockType.CHEST, 1); // Also get the chest item
                                             } else {
                                                 // Standard Block Drop
                                                 addToInventory(player, block, 1 + (doubleDrop ? 1 : 0));
@@ -684,8 +772,102 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                                 const pBottom = Math.floor((player.y + player.height) / TILE_SIZE);
                                 const overlapsPlayer = (mTileX >= pLeft && mTileX <= pRight && mTileY >= pTop && mTileY <= pBottom);
 
+                                // NPC Interaction
+                                const nearbyNPC = world.npcs.find(npc => {
+                                    const npcTileX = Math.floor(npc.x / TILE_SIZE);
+                                    const npcTileY = Math.floor(npc.y / TILE_SIZE);
+                                    return Math.abs(npcTileX - mTileX) <= 1 && Math.abs(npcTileY - mTileY) <= 1;
+                                });
+                                
+                                if (nearbyNPC && onNPCInteract) {
+                                    if (Date.now() - lastMineTime.current > 200) {
+                                        onNPCInteract(nearbyNPC);
+                                        lastMineTime.current = Date.now();
+                                        playSound('build');
+                                    }
+                                }
+                                // Furnace Interaction
+                                else if (targetBlock === BlockType.FURNACE && onFurnaceInteract) {
+                                    if (Date.now() - lastMineTime.current > 200) {
+                                        onFurnaceInteract(mTileX, mTileY);
+                                        lastMineTime.current = Date.now();
+                                        playSound('build');
+                                    }
+                                }
+                                // Crop Harvesting
+                                const crop = world.crops.find(c => c.x === mTileX && c.y === mTileY);
+                                if (crop && crop.growthStage >= 3) {
+                                    if (Date.now() - lastMineTime.current > 200) {
+                                        // Harvest crop
+                                        const cropItem = crop.type === BlockType.WHEAT ? BlockType.WHEAT :
+                                                       crop.type === BlockType.CARROT ? BlockType.CARROT :
+                                                       BlockType.POTATO;
+                                        const cropDef = getItemDef(cropItem);
+                                        
+                                        // Add to inventory
+                                        let added = false;
+                                        for (let i = 0; i < player.inventory.length; i++) {
+                                            if (player.inventory[i].id === cropItem) {
+                                                player.inventory[i].count += 1;
+                                                added = true;
+                                                break;
+                                            }
+                                        }
+                                        if (!added) {
+                                            const emptyIndex = player.inventory.findIndex(i => i.count === 0);
+                                            if (emptyIndex !== -1) {
+                                                player.inventory[emptyIndex] = {
+                                                    ...cropDef,
+                                                    id: cropItem,
+                                                    count: 1,
+                                                    type: cropDef.type || ItemType.CONSUMABLE
+                                                } as Item;
+                                                added = true;
+                                            }
+                                        }
+                                        
+                                        if (added) {
+                                            // Remove crop
+                                            world.crops = world.crops.filter(c => c !== crop);
+                                            onInventoryUpdate({...player});
+                                            playSound('mine');
+                                            lastMineTime.current = Date.now();
+                                        }
+                                    }
+                                }
+                                // Planting Seeds on Farmland
+                                else if (targetBlock === BlockType.FARMLAND && selectedItem && 
+                                        (selectedItem.id === BlockType.WHEAT_SEEDS || 
+                                         selectedItem.id === BlockType.CARROT_SEEDS || 
+                                         selectedItem.id === BlockType.POTATO_SEEDS)) {
+                                    const existingCrop = world.crops.find(c => c.x === mTileX && c.y === mTileY);
+                                    if (!existingCrop && selectedItem.count > 0) {
+                                        if (Date.now() - lastMineTime.current > 200) {
+                                            const cropType = selectedItem.id === BlockType.WHEAT_SEEDS ? BlockType.WHEAT :
+                                                         selectedItem.id === BlockType.CARROT_SEEDS ? BlockType.CARROT :
+                                                         BlockType.POTATO;
+                                            world.crops.push({
+                                                x: mTileX,
+                                                y: mTileY,
+                                                type: cropType,
+                                                growthStage: 0,
+                                                growthTimer: 0
+                                            });
+                                            selectedItem.count--;
+                                            if (selectedItem.count <= 0) {
+                                                const itemIndex = player.inventory.indexOf(selectedItem);
+                                                if (itemIndex !== -1) {
+                                                    player.inventory[itemIndex] = { id: BlockType.AIR, name: 'Empty', count: 0, type: ItemType.BLOCK };
+                                                }
+                                            }
+                                            onInventoryUpdate({...player});
+                                            playSound('build');
+                                            lastMineTime.current = Date.now();
+                                        }
+                                    }
+                                }
                                 // Door Toggle
-                                if (targetBlock === BlockType.DOOR_CLOSED || targetBlock === BlockType.DOOR_OPEN) {
+                                else if (targetBlock === BlockType.DOOR_CLOSED || targetBlock === BlockType.DOOR_OPEN) {
                                     if (Date.now() - lastMineTime.current > 200) {
                                         world.layers[mTileY][mTileX] = targetBlock === BlockType.DOOR_CLOSED ? BlockType.DOOR_OPEN : BlockType.DOOR_CLOSED;
                                         playSound('build');
@@ -693,12 +875,17 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                                         lastSwingTime.current = Date.now();
                                     }
                                 }
-                                else if (safeGetBlock(world, mTileX, mTileY) === BlockType.AIR && (!overlapsPlayer || selectedItem.placeable === BlockType.TORCH || selectedItem.placeable === BlockType.MUSHROOM || selectedItem.placeable === BlockType.SAPLING)) {
+                                else if (safeGetBlock(world, mTileX, mTileY) === BlockType.AIR && (!overlapsPlayer || selectedItem.placeable === BlockType.TORCH || selectedItem.placeable === BlockType.MUSHROOM || selectedItem.placeable === BlockType.SAPLING || selectedItem.placeable === BlockType.FARMLAND)) {
                                     if (Date.now() - lastMineTime.current > 200) {
                                         if (world.layers[mTileY]) {
                                             world.layers[mTileY][mTileX] = selectedItem.placeable;
                                             lastMineTime.current = Date.now();
                                             lastSwingTime.current = Date.now();
+
+                                            // Invalidate caches when world changes
+                                            invalidateLightingCache();
+                                            invalidateMapCache();
+
                                             addXp(2, mTileX * TILE_SIZE, mTileY * TILE_SIZE, true); // Skip immediate update
                                             
                                             onQuestProgress('build', selectedItem.placeable, 1);
@@ -708,6 +895,39 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                                             const itemIndex = player.inventory.indexOf(selectedItem);
                                             if (itemIndex !== -1 && selectedItem.count <= 0) {
                                                 player.inventory[itemIndex] = { id: BlockType.AIR, name: 'Empty', count: 0, type: ItemType.BLOCK };
+                                            }
+
+                                            // Boss Spawn Check (if placing certain items in specific locations)
+                                            if (selectedItem.placeable === BlockType.CRYSTAL && mTileY > world.height * 0.6 && world.bosses.length === 0) {
+                                                // Spawn Cave Guardian deep underground
+                                                world.bosses.push({
+                                                    x: mTileX * TILE_SIZE,
+                                                    y: (mTileY - 2) * TILE_SIZE,
+                                                    vx: 0,
+                                                    vy: 0,
+                                                    type: 'cave_guardian',
+                                                    life: 500,
+                                                    maxLife: 500,
+                                                    attackCooldown: 0,
+                                                    attackPattern: 0,
+                                                    phase: 0
+                                                });
+                                                spawnFloatingText(mTileX * TILE_SIZE, mTileY * TILE_SIZE, "BOSS SPAWNED!", '#ff0000');
+                                            } else if (selectedItem.placeable === BlockType.GLOW_TULIP && mTileY < world.height * 0.3 && world.bosses.length === 0) {
+                                                // Spawn Forest King on surface
+                                                world.bosses.push({
+                                                    x: mTileX * TILE_SIZE,
+                                                    y: (mTileY - 2) * TILE_SIZE,
+                                                    vx: 0,
+                                                    vy: 0,
+                                                    type: 'forest_king',
+                                                    life: 400,
+                                                    maxLife: 400,
+                                                    attackCooldown: 0,
+                                                    attackPattern: 0,
+                                                    phase: 0
+                                                });
+                                                spawnFloatingText(mTileX * TILE_SIZE, mTileY * TILE_SIZE, "BOSS SPAWNED!", '#ff0000');
                                             }
 
                                             onInventoryUpdate({...player});
@@ -750,6 +970,164 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                     mob.vx *= 0.95;
                     mob.vy *= 0.95;
                 } 
+                // WOLF AI (Aggressive, chases player)
+                else if (mob.type === 'wolf') {
+                    const dx = (player.x + player.width/2) - mob.x;
+                    const dy = (player.y + player.height/2) - mob.y;
+                    const dist = Math.sqrt(dx*dx + dy*dy);
+                    if (dist < 200) {
+                        mob.vx += (dx / dist) * 0.15;
+                        if (Math.abs(mob.vy) < 0.1 && Math.random() > 0.98) {
+                            mob.vy = -4;
+                        }
+                    } else if (Math.abs(mob.vx) < 0.5 && Math.random() > 0.95) {
+                        mob.vx = (Math.random() - 0.5) * 2;
+                    }
+                    mob.vx *= 0.92;
+                    mob.vy += GRAVITY;
+                }
+                // SPIDER AI (Fast, climbs)
+                else if (mob.type === 'spider') {
+                    const dx = (player.x + player.width/2) - mob.x;
+                    const dy = (player.y + player.height/2) - mob.y;
+                    const dist = Math.sqrt(dx*dx + dy*dy);
+                    if (dist < 180) {
+                        mob.vx += (dx / dist) * 0.2;
+                        // Can climb walls
+                        const nextTileX = Math.floor((mob.x + (mob.vx > 0 ? 20 : -5)) / TILE_SIZE);
+                        const nextTileY = Math.floor(mob.y / TILE_SIZE);
+                        const blockAhead = safeGetBlock(world, nextTileX, nextTileY);
+                        if (blockAhead && isSolid(blockAhead)) {
+                            mob.vy = -2;
+                        }
+                    } else if (Math.abs(mob.vx) < 0.5 && Math.random() > 0.96) {
+                        mob.vx = (Math.random() - 0.5) * 2.5;
+                    }
+                    mob.vx *= 0.88;
+                    mob.vy += GRAVITY * 0.8; // Slower fall
+                }
+                // SKELETON AI (Ranged attacker, slower)
+                else if (mob.type === 'skeleton') {
+                    const dx = (player.x + player.width/2) - mob.x;
+                    const dy = (player.y + player.height/2) - mob.y;
+                    const dist = Math.sqrt(dx*dx + dy*dy);
+                    if (dist < 250 && dist > 80) {
+                        // Keep distance
+                        mob.vx += (dx / dist) * 0.08;
+                    } else if (dist < 80) {
+                        // Back away
+                        mob.vx -= (dx / dist) * 0.1;
+                    } else if (Math.abs(mob.vx) < 0.5 && Math.random() > 0.97) {
+                        mob.vx = (Math.random() - 0.5) * 1.5;
+                    }
+                    mob.vx *= 0.93;
+                    mob.vy += GRAVITY;
+                }
+                // ZOMBIE AI (Slow, persistent)
+                else if (mob.type === 'zombie') {
+                    const dx = (player.x + player.width/2) - mob.x;
+                    const dy = (player.y + player.height/2) - mob.y;
+                    const dist = Math.sqrt(dx*dx + dy*dy);
+                    if (dist < 300) {
+                        mob.vx += (dx / dist) * 0.05; // Very slow
+                    } else if (Math.abs(mob.vx) < 0.3 && Math.random() > 0.98) {
+                        mob.vx = (Math.random() - 0.5) * 1;
+                    }
+                    mob.vx *= 0.95;
+                    mob.vy += GRAVITY;
+                }
+                // CREEPER AI (Explosive, approaches then explodes)
+                else if (mob.type === 'creeper') {
+                    const dx = (player.x + player.width/2) - mob.x;
+                    const dy = (player.y + player.height/2) - mob.y;
+                    const dist = Math.sqrt(dx*dx + dy*dy);
+                    if (dist < 200 && dist > 50) {
+                        // Approach player
+                        mob.vx += (dx / dist) * 0.08;
+                    } else if (dist < 50) {
+                        // Close enough - start "charging" (visual indicator)
+                        mob.vx *= 0.5; // Slow down
+                        // Explode after 2 seconds if still close
+                        if (!(mob as any).explodeTimer) (mob as any).explodeTimer = 0;
+                        (mob as any).explodeTimer++;
+                        if ((mob as any).explodeTimer > 120) { // 2 seconds at 60fps
+                            // Explode - damage player
+                            const damage = 25;
+                            player.health -= damage;
+                            spawnFloatingText(mob.x, mob.y, "BOOM!", '#ff0000');
+                            spawnParticles(mob.x, mob.y, '#ff0000');
+                            world.mobs = world.mobs.filter(m => m !== mob);
+                            playSound('build');
+                        }
+                    } else {
+                        (mob as any).explodeTimer = 0;
+                    }
+                    mob.vx *= 0.9;
+                    mob.vy += GRAVITY;
+                }
+                // SLIME AI (Jumps, splits on death)
+                else if (mob.type === 'slime') {
+                    if (Math.abs(mob.vy) < 0.1 && Math.random() > 0.97) {
+                        const dx = (player.x + player.width/2) - mob.x;
+                        const dy = (player.y + player.height/2) - mob.y;
+                        const dist = Math.sqrt(dx*dx + dy*dy);
+                        if (dist < 200) {
+                            mob.vx = (dx / dist) * 2;
+                            mob.vy = -3;
+                        } else {
+                            mob.vx = (Math.random() - 0.5) * 2;
+                            mob.vy = -2;
+                        }
+                    }
+                    mob.vx *= 0.9;
+                    mob.vy += GRAVITY;
+                }
+                // ENDERMAN AI (Teleports, avoids water)
+                else if (mob.type === 'enderman') {
+                    const dx = (player.x + player.width/2) - mob.x;
+                    const dy = (player.y + player.height/2) - mob.y;
+                    const dist = Math.sqrt(dx*dx + dy*dy);
+                    if (dist < 250) {
+                        // Check if on water - teleport away
+                        const tileX = Math.floor(mob.x / TILE_SIZE);
+                        const tileY = Math.floor(mob.y / TILE_SIZE);
+                        const blockBelow = safeGetBlock(world, tileX, tileY + 1);
+                        if (blockBelow === BlockType.WATER && Math.random() > 0.95) {
+                            // Teleport
+                            mob.x += (Math.random() - 0.5) * 200;
+                            mob.y += (Math.random() - 0.5) * 200;
+                        } else {
+                            mob.vx += (dx / dist) * 0.1;
+                        }
+                    } else if (Math.random() > 0.98) {
+                        // Random teleport
+                        mob.x += (Math.random() - 0.5) * 100;
+                        mob.y += (Math.random() - 0.5) * 100;
+                    }
+                    mob.vx *= 0.92;
+                    mob.vy += GRAVITY;
+                }
+                // GHAST AI (Flying, shoots projectiles)
+                else if (mob.type === 'ghast') {
+                    const dx = (player.x + player.width/2) - mob.x;
+                    const dy = (player.y + player.height/2) - mob.y;
+                    const dist = Math.sqrt(dx*dx + dy*dy);
+                    if (dist < 400 && dist > 150) {
+                        // Float around player
+                        mob.vx += (dx / dist) * 0.05;
+                        mob.vy += (dy / dist) * 0.05 - 0.1; // Float upward
+                    } else if (dist < 150) {
+                        // Back away
+                        mob.vx -= (dx / dist) * 0.1;
+                        mob.vy -= (dy / dist) * 0.1;
+                    }
+                    mob.vx *= 0.95;
+                    mob.vy *= 0.95;
+                    // Keep in air
+                    if (mob.y < (surfaceLevel - 50) * TILE_SIZE) {
+                        mob.vy += 0.1;
+                    }
+                }
                 // CRAWLER AI (Crab, Beetle, Snail)
                 else if (mob.type !== 'firefly') {
                     if (Math.abs(mob.vx) < 0.5 && Math.random() > 0.95) mob.vx = (Math.random() - 0.5) * 2;
@@ -803,10 +1181,183 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
         } catch(e) { /* ignore mob error */ }
 
         // --- DYNAMIC WORLD EVENTS ---
-        updateNature(world);
+        // Throttle nature updates - only run every 3 frames
+        if (frameCounter.current % 3 === 0) {
+            updateNature(world);
+        }
+        
+        // --- NPC UPDATE LOOP ---
+        updateNPCs(world, frameCounter.current);
+        
+        // --- CROP UPDATE LOOP ---
+        // Update crops every 5 frames
+        if (frameCounter.current % 5 === 0) {
+            world.crops.forEach(crop => {
+                crop.growthTimer++;
+                // Grow every 300 ticks (5 seconds at 60fps)
+                if (crop.growthTimer > 300) {
+                    crop.growthTimer = 0;
+                    if (crop.growthStage < 3) {
+                        crop.growthStage++;
+                    }
+                }
+            });
+        }
+        
+        // --- FISHING UPDATE LOOP ---
+        // Check if player can start fishing (Fishing Rod equipped and hovering over water)
+        const mouseWorldX = cameraX + mouse.current.x / zoom.current;
+        const mouseWorldY = cameraY + mouse.current.y / zoom.current;
+        const fishingTileX = Math.floor(mouseWorldX / TILE_SIZE);
+        const fishingTileY = Math.floor(mouseWorldY / TILE_SIZE);
+        const targetBlock = safeGetBlock(world, fishingTileX, fishingTileY);
+        const activeTool = player.inventory[player.selectedSlot];
+        
+        // Start fishing if conditions are met
+        if (!player.isFishing && activeTool && activeTool.id === BlockType.FISHING_ROD && targetBlock === BlockType.WATER && !mouse.current.leftDown) {
+            player.isFishing = true;
+            player.fishingTimer = 0;
+            player.fishingProgress = 0;
+        }
+        
+        if (player.isFishing) {
+            if (targetBlock !== BlockType.WATER || mouse.current.leftDown) {
+                // Stop fishing if not on water anymore or clicking
+                player.isFishing = false;
+                player.fishingTimer = 0;
+                player.fishingProgress = 0;
+            } else {
+                player.fishingTimer++;
+                const fishingDuration = 180 + Math.random() * 120; // 3-5 seconds at 60fps
+                player.fishingProgress = Math.min(1, player.fishingTimer / fishingDuration);
+                
+                // Catch fish!
+                if (player.fishingTimer >= fishingDuration) {
+                    // Determine fish type
+                    const roll = Math.random();
+                    let fishType: BlockType;
+                    if (roll > 0.95) {
+                        fishType = BlockType.CLOWNFISH; // Rare
+                    } else if (roll > 0.85) {
+                        fishType = BlockType.TUNA; // Uncommon
+                    } else if (roll > 0.60) {
+                        fishType = BlockType.SALMON; // Common
+                    } else {
+                        fishType = BlockType.FISH; // Very common
+                    }
+                    
+                    // Add fish to inventory
+                    const fishDef = getItemDef(fishType);
+                    let added = false;
+                    
+                    // Try to stack
+                    for (let i = 0; i < player.inventory.length; i++) {
+                        if (player.inventory[i].id === fishType) {
+                            player.inventory[i].count++;
+                            added = true;
+                            break;
+                        }
+                    }
+                    
+                    // Find empty slot
+                    if (!added) {
+                        const emptyIndex = player.inventory.findIndex(i => i.count === 0);
+                        if (emptyIndex !== -1) {
+                            player.inventory[emptyIndex] = {
+                                ...fishDef,
+                                id: fishType,
+                                count: 1,
+                                type: fishDef.type || ItemType.CONSUMABLE
+                            } as Item;
+                            added = true;
+                        }
+                    }
+                    
+                    if (added) {
+                        spawnFloatingText(player.x, player.y - 20, "Caught!", '#00ff00');
+                        playSound('mine');
+                        onQuestProgress('gather', fishType, 1);
+                        onInventoryUpdate({...player});
+                    }
+                    
+                    // Reset fishing
+                    player.isFishing = false;
+                    player.fishingTimer = 0;
+                    player.fishingProgress = 0;
+                }
+            }
+        }
+        
+        // --- BOSS UPDATE LOOP ---
+        try {
+            world.bosses.forEach(boss => {
+                const dx = (player.x + player.width/2) - boss.x;
+                const dy = (player.y + player.height/2) - boss.y;
+                const dist = Math.sqrt(dx*dx + dy*dy);
+                
+                boss.attackCooldown = Math.max(0, boss.attackCooldown - 1);
+                
+                if (boss.type === 'cave_guardian') {
+                    // Slow, tanky boss that charges
+                    if (dist < 400) {
+                        if (boss.attackCooldown === 0 && dist < 100) {
+                            // Charge attack
+                            boss.vx = (dx / dist) * 8;
+                            boss.vy = (dy / dist) * 4;
+                            boss.attackCooldown = 120;
+                            boss.attackPattern = (boss.attackPattern + 1) % 3;
+                        } else if (dist > 150) {
+                            boss.vx += (dx / dist) * 0.05;
+                        }
+                    }
+                    boss.vx *= 0.95;
+                    boss.vy += GRAVITY * 0.5;
+                } else if (boss.type === 'forest_king') {
+                    // Fast, agile boss
+                    if (dist < 500) {
+                        if (boss.attackCooldown === 0 && dist < 80) {
+                            // Jump attack
+                            boss.vy = -6;
+                            boss.vx = (dx / dist) * 5;
+                            boss.attackCooldown = 90;
+                        } else {
+                            boss.vx += (dx / dist) * 0.1;
+                        }
+                    }
+                    boss.vx *= 0.92;
+                    boss.vy += GRAVITY;
+                }
+                
+                // Update phase based on health
+                const healthPercent = boss.life / boss.maxLife;
+                if (healthPercent < 0.5 && boss.phase === 0) {
+                    boss.phase = 1;
+                } else if (healthPercent < 0.25 && boss.phase === 1) {
+                    boss.phase = 2;
+                }
+                
+                // Collision
+                boss.x += boss.vx;
+                let bx = Math.floor(boss.x / TILE_SIZE);
+                let by = Math.floor(boss.y / TILE_SIZE);
+                if (isSolid(safeGetBlock(world, bx, by) || 0)) {
+                    boss.x -= boss.vx;
+                    boss.vx = -boss.vx * 0.5;
+                }
+                
+                boss.y += boss.vy;
+                bx = Math.floor(boss.x / TILE_SIZE);
+                by = Math.floor(boss.y / TILE_SIZE);
+                if (isSolid(safeGetBlock(world, bx, by) || 0)) {
+                    if (boss.vy > 0) boss.y = by * TILE_SIZE - 32;
+                    boss.vy = 0;
+                }
+            });
+        } catch(e) { /* ignore boss error */ }
         
         // --- SPAWN NEW Mobs ---
-        if (Math.random() > 0.99) { 
+        // Throttle mob spawning - only check every 60 frames (~1 second at 60fps)
+        if (frameCounter.current % 60 === 0 && Math.random() > 0.5) { 
             const mobLimit = 50;
             if (world.mobs.length < mobLimit) {
                  const x = Math.floor(Math.random() * world.width);
@@ -860,6 +1411,14 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
 
         world.time += 0.25; 
         if (world.time >= 1440) world.time = 0;
+        
+        // Mana Regeneration
+        if (player.mana < player.maxMana) {
+            player.mana = Math.min(player.maxMana, (player.mana || 0) + 0.1);
+        }
+
+        // Increment frame counter
+        frameCounter.current++;
     } catch (e) {
         console.warn("Update loop error caught", e);
     }
@@ -1301,7 +1860,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
   };
   
   const drawMiniMap = (ctx: CanvasRenderingContext2D, width: number, player: Player, world: World) => {
-      if (!settings.showMiniMap || !mapCanvasRef.current) return;
+      // Use cached map image for performance
+      const mapCanvas = getMapImage(world) || mapCanvasRef.current;
+      if (!settings.showMiniMap || !mapCanvas) return;
       
       const mapW = 150;
       const mapH = 100;
@@ -1315,7 +1876,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
       ctx.fillStyle = 'rgba(0,0,0,0.5)';
       ctx.fillRect(mapX, mapY, mapW, mapH);
       
-      ctx.drawImage(mapCanvasRef.current, mapX, mapY, mapW, mapH);
+      ctx.drawImage(mapCanvas, mapX, mapY, mapW, mapH);
       
       const px = (player.x / (world.width * TILE_SIZE)) * mapW;
       const py = (player.y / (world.height * TILE_SIZE)) * mapH;
@@ -1324,7 +1885,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
   };
   
   const drawFullMap = (ctx: CanvasRenderingContext2D, width: number, height: number, player: Player, world: World) => {
-      if (!showFullMap || !mapCanvasRef.current) return;
+      // Use cached map image for performance
+      const mapCanvas = getMapImage(world) || mapCanvasRef.current;
+      if (!showFullMap || !mapCanvas) return;
       
       ctx.fillStyle = 'rgba(0,0,0,0.8)';
       ctx.fillRect(0,0,width,height);
@@ -1336,7 +1899,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
       const offsetY = (height - drawH) / 2;
       
       ctx.imageSmoothingEnabled = false;
-      ctx.drawImage(mapCanvasRef.current, offsetX, offsetY, drawW, drawH);
+      ctx.drawImage(mapCanvas, offsetX, offsetY, drawW, drawH);
       
       const px = (player.x / (world.width * TILE_SIZE)) * drawW;
       const py = (player.y / (world.height * TILE_SIZE)) * drawH;
@@ -1377,7 +1940,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
       // 3. High-Fidelity Details (Deterministic Procedural Generation)
       const noise = Math.abs(Math.sin(wx * 12.9898 + wy * 78.233) * 43758.5453) % 1;
       
-      if (block === BlockType.STONE || block === BlockType.COAL_ORE || block === BlockType.IRON_ORE || block === BlockType.GOLD_ORE || block === BlockType.MITHRIL_ORE || block === BlockType.ADAMANTITE_ORE) {
+      if (block === BlockType.STONE || block === BlockType.COAL_ORE || block === BlockType.IRON_ORE || block === BlockType.GOLD_ORE || block === BlockType.MITHRIL_ORE || block === BlockType.ADAMANTITE_ORE || block === BlockType.DIAMOND_ORE || block === BlockType.PLATINUM_ORE || block === BlockType.OBSIDIAN) {
            // Stone Rocks / Cracks - USING RECTANGLES TO PREVENT TRIANGLE GLITCHES
            ctx.fillStyle = "rgba(0,0,0,0.15)";
            if (noise > 0.7) {
@@ -1453,6 +2016,32 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                 ctx.fillRect(x + 4, y + 4, 2, 2);
             }
       }
+      else if (block === BlockType.DIAMOND_ORE) {
+            ctx.fillStyle = "#00e5ff";
+            ctx.fillRect(x + 3, y + 3, 6, 6);
+            ctx.fillRect(x + 9, y + 9, 3, 3);
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(x + 5, y + 5, 2, 2);
+            if (Date.now() % 600 < 100) { 
+                ctx.fillStyle = "rgba(200,255,255,0.9)";
+                ctx.fillRect(x + 4, y + 4, 4, 4);
+            }
+      }
+      else if (block === BlockType.PLATINUM_ORE) {
+            ctx.fillStyle = "#e5e5e5";
+            ctx.fillRect(x + 3, y + 3, 5, 5);
+            ctx.fillRect(x + 9, y + 9, 3, 3);
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(x + 4, y + 4, 1, 1);
+            ctx.fillRect(x + 6, y + 6, 1, 1);
+      }
+      else if (block === BlockType.OBSIDIAN) {
+            ctx.fillStyle = "#1a1a2e";
+            ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+            ctx.fillStyle = "rgba(100, 50, 150, 0.3)";
+            ctx.fillRect(x + 2, y + 2, 4, 4);
+            ctx.fillRect(x + 10, y + 10, 2, 2);
+      }
 
       // 4. Connected Borders (Outline to Air)
       const borderThick = 2;
@@ -1501,19 +2090,30 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
     try {
         const canvas = canvasRef.current;
         if (!canvas) return;
+        
         const ctx = canvas.getContext('2d', { alpha: false });
         if (!ctx) return;
         const player = playerRef.current;
         const world = worldRef.current;
-        if (!player || !world) return;
+        if (!player || !world) {
+            // If world/player not ready, fill with black and return
+            ctx.fillStyle = '#000000';
+            ctx.fillRect(0, 0, canvas.width || window.innerWidth, canvas.height || window.innerHeight);
+            return;
+        }
 
         // Force sanitize camera inputs just in case
         if (!Number.isFinite(player.x)) player.x = 0;
         if (!Number.isFinite(player.y)) player.y = 0;
 
-        if (canvas.width !== window.innerWidth || canvas.height !== window.innerHeight) {
-            canvas.width = window.innerWidth;
-            canvas.height = window.innerHeight;
+        // Set canvas size - use getBoundingClientRect for accurate size
+        const rect = canvas.getBoundingClientRect();
+        const targetWidth = rect.width || window.innerWidth;
+        const targetHeight = rect.height || window.innerHeight;
+        
+        if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+            canvas.width = targetWidth;
+            canvas.height = targetHeight;
             ctx.imageSmoothingEnabled = false;
         }
 
@@ -1526,14 +2126,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
         ctx.save();
         ctx.scale(zoom.current, zoom.current);
 
-        // Render Guard
-        let lighting: LightingContext;
-        try {
-            lighting = computeVisibleLightMap(world, cameraX, cameraY, effectiveWidth, effectiveHeight);
-        } catch(e) {
-            // Fallback lighting if calculation crashes
-            lighting = { startX:0, endX:0, startY:0, endY:0, lightMap: new Float32Array(0), width:0, height:0 };
-        }
+        // Render Guard - Use cached lighting for performance
+        const lighting = getCachedLighting(world, cameraX, cameraY, effectiveWidth, effectiveHeight);
 
         drawBackground(ctx, effectiveWidth, effectiveHeight, world, cameraX, cameraY);
 
@@ -1734,6 +2328,201 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
 
                         continue;
                     }
+                    if (block === BlockType.ANVIL) {
+                        ctx.fillStyle = '#424242';
+                        ctx.fillRect(screenX + 2, screenY + 8, 12, 8);
+                        ctx.fillStyle = '#616161';
+                        ctx.fillRect(screenX + 4, screenY + 4, 8, 4);
+                        ctx.fillStyle = '#757575';
+                        ctx.fillRect(screenX + 6, screenY, 4, 4);
+                        continue;
+                    }
+                    if (block === BlockType.FURNACE) {
+                        ctx.fillStyle = '#616161';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        ctx.fillStyle = '#424242';
+                        ctx.fillRect(screenX + 2, screenY + 2, 12, 12);
+                        // Fire glow
+                        const time = Date.now() / 1000;
+                        const flicker = getFireFlicker(time, wx * 5 + wy);
+                        ctx.fillStyle = `rgba(255, 100, 0, ${0.3 * flicker})`;
+                        ctx.fillRect(screenX + 4, screenY + 10, 8, 4);
+                        continue;
+                    }
+                    if (block === BlockType.FARMLAND) {
+                        ctx.fillStyle = '#8d6e63';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        // Farmland texture - rows
+                        ctx.fillStyle = 'rgba(0, 0, 0, 0.1)';
+                        for (let i = 0; i < 4; i++) {
+                            ctx.fillRect(screenX, screenY + i * 4, TILE_SIZE, 1);
+                        }
+                        continue;
+                    }
+                    if (block === BlockType.CACTUS) {
+                        ctx.fillStyle = '#4caf50';
+                        ctx.fillRect(screenX + 4, screenY, 8, TILE_SIZE);
+                        ctx.fillStyle = '#2e7d32';
+                        ctx.fillRect(screenX + 4, screenY, 8, 2);
+                        continue;
+                    }
+                    if (block === BlockType.SNOW_BLOCK) {
+                        ctx.fillStyle = '#ffffff';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        ctx.fillStyle = 'rgba(200, 200, 255, 0.3)';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        continue;
+                    }
+                    if (block === BlockType.CORAL) {
+                        ctx.fillStyle = '#ff5722';
+                        ctx.beginPath();
+                        ctx.arc(screenX + TILE_SIZE/2, screenY + TILE_SIZE, 6, 0, Math.PI * 2);
+                        ctx.fill();
+                        ctx.fillStyle = '#ff8a65';
+                        ctx.beginPath();
+                        ctx.arc(screenX + TILE_SIZE/2, screenY + TILE_SIZE - 2, 4, 0, Math.PI * 2);
+                        ctx.fill();
+                        continue;
+                    }
+                    if (block === BlockType.HELLSTONE) {
+                        ctx.fillStyle = '#8b0000';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        ctx.fillStyle = '#ff0000';
+                        ctx.fillRect(screenX + 2, screenY + 2, 4, 4);
+                        continue;
+                    }
+                    if (block === BlockType.SOUL_SAND) {
+                        ctx.fillStyle = '#3e2723';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        ctx.fillStyle = 'rgba(100, 100, 100, 0.5)';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        continue;
+                    }
+                    if (block === BlockType.LAVA) {
+                        const time = Date.now() / 1000;
+                        const flicker = getFireFlicker(time, wx * 5 + wy);
+                        ctx.fillStyle = `rgba(255, 69, 0, ${0.8 + flicker * 0.2})`;
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        ctx.fillStyle = '#ff4500';
+                        ctx.fillRect(screenX + 2, screenY + 2, 4, 4);
+                        continue;
+                    }
+                    if (block === BlockType.JUNGLE_LOG) {
+                        ctx.fillStyle = '#3e2723';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        ctx.fillStyle = '#2e1a1a';
+                        ctx.fillRect(screenX, screenY, 2, TILE_SIZE);
+                        continue;
+                    }
+                    if (block === BlockType.JUNGLE_LEAVES) {
+                        ctx.fillStyle = '#1b5e20';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, 2);
+                        continue;
+                    }
+                    if (block === BlockType.BAMBOO) {
+                        ctx.fillStyle = '#8bc34a';
+                        ctx.fillRect(screenX + 6, screenY, 4, TILE_SIZE);
+                        ctx.fillStyle = '#689f38';
+                        ctx.fillRect(screenX + 6, screenY, 4, 2);
+                        continue;
+                    }
+                    if (block === BlockType.ENCHANTING_TABLE) {
+                        ctx.fillStyle = '#6a1b9a';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        ctx.fillStyle = '#8e24aa';
+                        ctx.fillRect(screenX + 2, screenY + 2, 12, 12);
+                        // Magic glow
+                        const time = Date.now() / 1000;
+                        const glow = Math.sin(time * 3) * 0.3 + 0.7;
+                        ctx.fillStyle = `rgba(156, 39, 176, ${0.4 * glow})`;
+                        ctx.fillRect(screenX + 4, screenY + 4, 8, 8);
+                        continue;
+                    }
+                    if (block === BlockType.BREWING_STAND) {
+                        ctx.fillStyle = '#6d4c41';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        // Stand base
+                        ctx.fillStyle = '#5d4037';
+                        ctx.fillRect(screenX + 4, screenY + 10, 8, 4);
+                        // Stand rods
+                        ctx.fillStyle = '#424242';
+                        ctx.fillRect(screenX + 5, screenY + 4, 2, 6);
+                        ctx.fillRect(screenX + 9, screenY + 4, 2, 6);
+                        ctx.fillRect(screenX + 13, screenY + 4, 2, 6);
+                        continue;
+                    }
+                    if (block === BlockType.SMITHING_TABLE) {
+                        ctx.fillStyle = '#424242';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        // Table top
+                        ctx.fillStyle = '#616161';
+                        ctx.fillRect(screenX + 2, screenY + 2, 12, 12);
+                        // Anvil-like detail
+                        ctx.fillStyle = '#212121';
+                        ctx.fillRect(screenX + 6, screenY + 4, 4, 8);
+                        continue;
+                    }
+                    if (block === BlockType.LOOM) {
+                        ctx.fillStyle = '#8d6e63';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        // Loom frame
+                        ctx.fillStyle = '#5d4037';
+                        ctx.fillRect(screenX + 2, screenY + 2, 12, 2);
+                        ctx.fillRect(screenX + 2, screenY + 12, 12, 2);
+                        ctx.fillRect(screenX + 2, screenY + 4, 2, 8);
+                        ctx.fillRect(screenX + 12, screenY + 4, 2, 8);
+                        continue;
+                    }
+                    if (block === BlockType.CARTOGRAPHY_TABLE) {
+                        ctx.fillStyle = '#795548';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        // Table with map
+                        ctx.fillStyle = '#6d4c41';
+                        ctx.fillRect(screenX + 2, screenY + 10, 12, 4);
+                        // Map on table
+                        ctx.fillStyle = '#8d6e63';
+                        ctx.fillRect(screenX + 4, screenY + 4, 8, 6);
+                        ctx.fillStyle = '#4a148c';
+                        ctx.fillRect(screenX + 5, screenY + 5, 2, 2);
+                        ctx.fillRect(screenX + 9, screenY + 7, 2, 2);
+                        continue;
+                    }
+                    if (block === BlockType.COBBLESTONE) {
+                        ctx.fillStyle = '#616161';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        // Cobblestone texture
+                        ctx.fillStyle = 'rgba(0, 0, 0, 0.2)';
+                        ctx.fillRect(screenX + 2, screenY + 2, 4, 4);
+                        ctx.fillRect(screenX + 10, screenY + 6, 4, 4);
+                        ctx.fillRect(screenX + 6, screenY + 10, 4, 4);
+                        continue;
+                    }
+                    if (block === BlockType.GLASS) {
+                        ctx.fillStyle = 'rgba(179, 229, 252, 0.6)';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        ctx.strokeStyle = 'rgba(255, 255, 255, 0.3)';
+                        ctx.lineWidth = 1;
+                        ctx.strokeRect(screenX + 0.5, screenY + 0.5, TILE_SIZE - 1, TILE_SIZE - 1);
+                        continue;
+                    }
+                    if (block === BlockType.ICE) {
+                        ctx.fillStyle = '#e0f7fa';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        ctx.fillStyle = 'rgba(255, 255, 255, 0.4)';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, 2);
+                        ctx.fillRect(screenX, screenY, 2, TILE_SIZE);
+                        continue;
+                    }
+                    if (block === BlockType.SNOW) {
+                        ctx.fillStyle = '#ffffff';
+                        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+                        ctx.fillStyle = 'rgba(200, 200, 255, 0.2)';
+                        ctx.fillRect(screenX + 2, screenY + 2, 4, 4);
+                        ctx.fillRect(screenX + 10, screenY + 10, 2, 2);
+                        continue;
+                    }
                     
                     if (block === BlockType.OAK_LEAVES || block === BlockType.PINE_LEAVES || block === BlockType.BEECH_LEAVES) {
                         const time = Date.now() / 1000;
@@ -1786,8 +2575,82 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
             if (autoTool) activeTool = autoTool;
         }
 
-        drawPlayer(ctx, player, cameraX, cameraY, activeTool);
+        drawPlayer(ctx, player, cameraX, cameraY, activeTool, lastSwingTime.current);
+        
+        // Draw Fishing Progress
+        if (player.isFishing && activeTool && activeTool.id === BlockType.FISHING_ROD) {
+            const mouseWorldX = cameraX + mouse.current.x / zoom.current;
+            const mouseWorldY = cameraY + mouse.current.y / zoom.current;
+            const fishingX = Math.floor(mouseWorldX - cameraX);
+            const fishingY = Math.floor(mouseWorldY - cameraY);
+            
+            // Progress bar above fishing spot
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+            ctx.fillRect(fishingX - 20, fishingY - 20, 40, 6);
+            ctx.fillStyle = '#00ff00';
+            ctx.fillRect(fishingX - 19, fishingY - 19, (player.fishingProgress * 38), 4);
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 1;
+            ctx.strokeRect(fishingX - 20, fishingY - 20, 40, 6);
+        }
+        
         drawParticles(ctx, cameraX, cameraY);
+        
+        // Draw Bosses
+        world.bosses.forEach(boss => {
+            const bx = boss.x - cameraX;
+            const by = boss.y - cameraY;
+            
+            if (boss.type === 'cave_guardian') {
+                // Large stone golem
+                ctx.fillStyle = '#616161';
+                ctx.fillRect(bx, by, 32, 32);
+                ctx.fillStyle = '#424242';
+                ctx.fillRect(bx + 4, by + 4, 24, 24);
+                ctx.fillStyle = '#ff0000';
+                ctx.fillRect(bx + 10, by + 10, 4, 4);
+                ctx.fillRect(bx + 18, by + 10, 4, 4);
+            } else if (boss.type === 'forest_king') {
+                // Large tree creature
+                ctx.fillStyle = '#4e342e';
+                ctx.fillRect(bx + 8, by, 16, 32);
+                ctx.fillStyle = '#2e7d32';
+                ctx.fillRect(bx, by - 8, 32, 16);
+                ctx.fillStyle = '#ff0000';
+                ctx.fillRect(bx + 12, by + 8, 2, 2);
+                ctx.fillRect(bx + 18, by + 8, 2, 2);
+            }
+        });
+        
+        // Draw NPCs
+        drawNPCs(ctx, world.npcs, cameraX, cameraY, canvas.width, canvas.height);
+        
+        // Draw Crops
+        world.crops.forEach(crop => {
+            const cx = crop.x * TILE_SIZE - cameraX;
+            const cy = crop.y * TILE_SIZE - cameraY;
+            
+            if (cx > -TILE_SIZE && cx < canvas.width + TILE_SIZE && cy > -TILE_SIZE && cy < canvas.height + TILE_SIZE) {
+                const height = 4 + crop.growthStage * 3;
+                const color = crop.type === BlockType.WHEAT ? '#fdd835' :
+                             crop.type === BlockType.CARROT ? '#ff9800' :
+                             '#f5f5dc';
+                
+                // Crop stem
+                ctx.fillStyle = '#8bc34a';
+                ctx.fillRect(cx + 6, cy + TILE_SIZE - height, 4, height);
+                
+                // Crop top
+                if (crop.growthStage >= 2) {
+                    ctx.fillStyle = color;
+                    ctx.fillRect(cx + 4, cy + TILE_SIZE - height - 4, 8, 4);
+                }
+                if (crop.growthStage >= 3) {
+                    // Fully grown - add more detail
+                    ctx.fillRect(cx + 2, cy + TILE_SIZE - height - 6, 12, 6);
+                }
+            }
+        });
         
         world.mobs.forEach(mob => {
             const mx = mob.x - cameraX;
@@ -1845,6 +2708,98 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                 ctx.fillRect(mx, my + 4, 10, 6);
                 ctx.fillStyle = '#ffeb3b'; 
                 ctx.fillRect(mx + 2, my + 2, 2, 2); // eyes
+            } else if (mob.type === 'wolf') {
+                ctx.fillStyle = '#616161'; // gray body
+                ctx.fillRect(mx + 2, my + 4, 10, 8);
+                ctx.fillStyle = '#424242'; // darker head
+                ctx.fillRect(mx + (mob.vx > 0 ? 8 : 0), my + 2, 6, 6);
+                ctx.fillStyle = '#ff0000'; // eyes
+                ctx.fillRect(mx + (mob.vx > 0 ? 10 : 2), my + 4, 1, 1);
+                ctx.fillRect(mx + (mob.vx > 0 ? 12 : 4), my + 4, 1, 1);
+            } else if (mob.type === 'spider') {
+                ctx.fillStyle = '#424242'; // dark body
+                ctx.fillRect(mx + 2, my + 4, 8, 6);
+                // Legs
+                ctx.fillStyle = '#212121';
+                const legAngle = Math.sin(mob.x * 0.3) * 2;
+                ctx.fillRect(mx - 2, my + 6, 2, 4);
+                ctx.fillRect(mx + 12, my + 6, 2, 4);
+                ctx.fillRect(mx - 1, my + 8, 2, 3);
+                ctx.fillRect(mx + 11, my + 8, 2, 3);
+                // Eyes
+                ctx.fillStyle = '#ff0000';
+                ctx.fillRect(mx + 3, my + 4, 1, 1);
+                ctx.fillRect(mx + 6, my + 4, 1, 1);
+            } else if (mob.type === 'skeleton') {
+                ctx.fillStyle = '#f5f5f5'; // white bones
+                ctx.fillRect(mx + 2, my + 2, 10, 12);
+                ctx.fillStyle = '#424242'; // skull
+                ctx.fillRect(mx + 4, my, 6, 6);
+                ctx.fillStyle = '#000000'; // eye sockets
+                ctx.fillRect(mx + 5, my + 2, 1, 1);
+                ctx.fillRect(mx + 8, my + 2, 1, 1);
+            } else if (mob.type === 'zombie') {
+                ctx.fillStyle = '#4caf50'; // greenish body
+                ctx.fillRect(mx + 2, my + 4, 10, 10);
+                ctx.fillStyle = '#388e3c'; // darker head
+                ctx.fillRect(mx + 3, my + 2, 8, 6);
+                ctx.fillStyle = '#000000'; // eyes
+                ctx.fillRect(mx + 5, my + 4, 1, 1);
+                ctx.fillRect(mx + 8, my + 4, 1, 1);
+            } else if (mob.type === 'creeper') {
+                const explodeTimer = (mob as any).explodeTimer || 0;
+                const charge = Math.min(1, explodeTimer / 120);
+                ctx.fillStyle = charge > 0.5 ? '#ff0000' : '#4caf50'; // Red when charging
+                ctx.fillRect(mx + 2, my + 2, 12, 14);
+                ctx.fillStyle = '#000000';
+                // Creeper face
+                ctx.fillRect(mx + 4, my + 6, 2, 2);
+                ctx.fillRect(mx + 10, my + 6, 2, 2);
+                ctx.fillRect(mx + 6, my + 10, 4, 2);
+            } else if (mob.type === 'slime') {
+                const bounce = Math.sin(Date.now() / 200 + mob.x) * 2;
+                ctx.fillStyle = '#4caf50';
+                ctx.beginPath();
+                ctx.ellipse(mx + 8, my + 12 + bounce, 8, 6, 0, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.fillStyle = '#66bb6a';
+                ctx.beginPath();
+                ctx.ellipse(mx + 8, my + 10 + bounce, 6, 4, 0, 0, Math.PI * 2);
+                ctx.fill();
+                // Eyes
+                ctx.fillStyle = '#000000';
+                ctx.fillRect(mx + 4, my + 8 + bounce, 2, 2);
+                ctx.fillRect(mx + 10, my + 8 + bounce, 2, 2);
+            } else if (mob.type === 'enderman') {
+                ctx.fillStyle = '#1a1a2e'; // Dark purple
+                ctx.fillRect(mx + 2, my, 12, 16);
+                ctx.fillStyle = '#4a148c';
+                ctx.fillRect(mx + 2, my, 12, 4);
+                // Glowing eyes
+                ctx.fillStyle = '#ff00ff';
+                ctx.fillRect(mx + 4, my + 4, 2, 2);
+                ctx.fillRect(mx + 10, my + 4, 2, 2);
+            } else if (mob.type === 'ghast') {
+                // Large floating ghost
+                ctx.fillStyle = '#f5f5f5';
+                ctx.beginPath();
+                ctx.arc(mx + 8, my + 8, 10, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.fillStyle = '#e0e0e0';
+                ctx.beginPath();
+                ctx.arc(mx + 8, my + 8, 8, 0, Math.PI * 2);
+                ctx.fill();
+                // Tentacles
+                for (let i = 0; i < 4; i++) {
+                    ctx.fillRect(mx + 4 + i * 3, my + 16, 2, 4);
+                }
+                // Sad face
+                ctx.fillStyle = '#000000';
+                ctx.fillRect(mx + 4, my + 6, 2, 2);
+                ctx.fillRect(mx + 10, my + 6, 2, 2);
+                ctx.beginPath();
+                ctx.arc(mx + 8, my + 10, 3, 0, Math.PI);
+                ctx.stroke();
             }
         });
 
@@ -1886,9 +2841,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
             }
         }
 
-        const rect = canvas.getBoundingClientRect();
-        const mouseWorldX = (mouse.current.x - rect.left) / zoom.current + cameraX;
-        const mouseWorldY = (mouse.current.y - rect.top) / zoom.current + cameraY;
+        const canvasRect = canvas.getBoundingClientRect();
+        const mouseWorldX = (mouse.current.x - canvasRect.left) / zoom.current + cameraX;
+        const mouseWorldY = (mouse.current.y - canvasRect.top) / zoom.current + cameraY;
         const cursorTileX = Math.floor(mouseWorldX / TILE_SIZE);
         const cursorTileY = Math.floor(mouseWorldY / TILE_SIZE);
 
