@@ -37,9 +37,23 @@ export const generateWorld = (): World => {
   const surfaceLevel = Math.floor(WORLD_HEIGHT * 0.15); 
   const heights: number[] = [];
   
+  // Generate initial heightmap with smaller amplitudes for smoother terrain
   for (let x = 0; x < WORLD_WIDTH; x++) {
-     const noise = Math.sin(x * 0.01) * 15 + Math.sin(x * 0.005) * 30 + Math.sin(x * 0.02) * 5;
+     const noise = Math.sin(x * 0.008) * 6 + Math.sin(x * 0.003) * 8 + Math.sin(x * 0.015) * 2;
      heights[x] = surfaceLevel + Math.floor(noise);
+  }
+  
+  // Smooth the heightmap to reduce abrupt changes (5-pass smoothing für glattere Oberfläche)
+  for (let pass = 0; pass < 5; pass++) {
+    const smoothed: number[] = [...heights];
+    for (let x = 1; x < WORLD_WIDTH - 1; x++) {
+      // Average with neighbors for smoother transitions
+      smoothed[x] = Math.floor((heights[x-1] + heights[x] + heights[x+1]) / 3);
+    }
+    // Keep edges unchanged
+    smoothed[0] = heights[0];
+    smoothed[WORLD_WIDTH - 1] = heights[WORLD_WIDTH - 1];
+    heights.splice(0, heights.length, ...smoothed);
   }
 
   // 2. Fill Blocks & Walls (Base Terrain)
@@ -209,8 +223,8 @@ export const generateWorld = (): World => {
     const isForest = biomeRatio >= 0.50; // Most of the world is forest
     const isJungle = biomeRatio >= 0.15 && biomeRatio < 0.30;
     
-    // Forest Trees - MORE trees (reduced threshold for more trees)
-    if (isForest && grid[h] && grid[h][x] === BlockType.GRASS && rng.next() > 0.85 && x > 5 && x < WORLD_WIDTH - 5) {
+    // Forest Trees - MEHR Bäume (niedrigere Schwelle = mehr Bäume)
+    if (isForest && grid[h] && grid[h][x] === BlockType.GRASS && rng.next() > 0.70 && x > 5 && x < WORLD_WIDTH - 5) {
       let crowded = false;
       for(let k=-3; k<=3; k++) {
           if (grid[h-1] && grid[h-1][x+k] !== BlockType.AIR) crowded = true;
@@ -226,8 +240,8 @@ export const generateWorld = (): World => {
       }
     }
     
-    // Jungle Trees - MORE trees (reduced threshold)
-    if (isJungle && grid[h] && grid[h][x] === BlockType.GRASS && rng.next() > 0.80 && x > 5 && x < WORLD_WIDTH - 5) {
+    // Jungle Trees - MEHR Bäume (niedrigere Schwelle)
+    if (isJungle && grid[h] && grid[h][x] === BlockType.GRASS && rng.next() > 0.65 && x > 5 && x < WORLD_WIDTH - 5) {
       let crowded = false;
       for(let k=-3; k<=3; k++) {
           if (grid[h-1] && grid[h-1][x+k] !== BlockType.AIR) crowded = true;
@@ -343,8 +357,13 @@ const generateDeepCaverns = (grid: number[][], rng: PseudoRandom, startY: number
 
     // 2. Cellular Automata Smoothing (5 passes)
     // This creates large, smooth, organic shapes
+    // Performance: Direktes Array-Copying statt JSON.parse(JSON.stringify())
     for(let i=0; i<5; i++) {
-        const newMap = JSON.parse(JSON.stringify(caveMap));
+        // Performance: Effizientes Array-Copying
+        const newMap: number[][] = [];
+        for(let y=0; y<mapHeight; y++) {
+            newMap[y] = [...caveMap[y]]; // Shallow copy der Zeilen
+        }
         for(let y=1; y<mapHeight-1; y++) {
             for(let x=1; x<mapWidth-1; x++) {
                 let neighbors = 0;
@@ -507,9 +526,9 @@ const decorateCaves = (grid: number[][], rng: PseudoRandom, surfaceLevel: number
 };
 
 const generateLakesAndPonds = (grid: number[][], wallGrid: number[][], heights: number[], rng: PseudoRandom, surfaceLevel: number) => {
-    // Generate different sized water bodies - REDUCED frequency
-    const lakeCount = Math.floor(WORLD_WIDTH * 0.02); // ~2% of world width = lakes (rare)
-    const pondCount = Math.floor(WORLD_WIDTH * 0.03); // ~3% = small ponds (rare)
+    // Generate different sized water bodies - STARK REDUZIERT für glattere Oberfläche
+    const lakeCount = Math.floor(WORLD_WIDTH * 0.001); // ~0.1% of world width = lakes (extrem selten)
+    const pondCount = Math.floor(WORLD_WIDTH * 0.002); // ~0.2% = small ponds (sehr selten)
     
     // Generate large lakes
     for (let i = 0; i < lakeCount; i++) {
@@ -523,12 +542,19 @@ const generateLakesAndPonds = (grid: number[][], wallGrid: number[][], heights: 
         
         if (isOcean || isNether) continue; // Skip ocean and nether
         
-        // Check if terrain is relatively flat (good for lakes)
+        // Check if terrain is very flat (good for lakes) - stricter conditions
         const leftHeight = centerX > 0 ? heights[centerX - 1] : centerY;
         const rightHeight = centerX < WORLD_WIDTH - 1 ? heights[centerX + 1] : centerY;
         const heightDiff = Math.abs(leftHeight - centerY) + Math.abs(rightHeight - centerY);
         
-        if (heightDiff > 8) continue; // Too steep for a lake
+        // Check wider area for flatness
+        let maxHeightDiff = 0;
+        for (let checkX = Math.max(0, centerX - 5); checkX <= Math.min(WORLD_WIDTH - 1, centerX + 5); checkX++) {
+          const diff = Math.abs(heights[checkX] - centerY);
+          if (diff > maxHeightDiff) maxHeightDiff = diff;
+        }
+        
+        if (heightDiff > 4 || maxHeightDiff > 3) continue; // Too steep for a lake - much stricter
         
         // Lake size (radius)
         const lakeRadius = 8 + Math.floor(rng.next() * 12); // 8-20 blocks radius

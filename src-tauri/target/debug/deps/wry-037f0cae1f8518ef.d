@@ -1,0 +1,11 @@
+C:\Users\jgrae\projects\deepamph-lite\src-tauri\target\debug\deps\wry-037f0cae1f8518ef.d: C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\lib.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\error.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\proxy.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\web_context.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\webview2\mod.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\webview2\drag_drop.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\webview2\util.rs
+
+C:\Users\jgrae\projects\deepamph-lite\src-tauri\target\debug\deps\libwry-037f0cae1f8518ef.rmeta: C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\lib.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\error.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\proxy.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\web_context.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\webview2\mod.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\webview2\drag_drop.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\webview2\util.rs
+
+C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\lib.rs:
+C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\error.rs:
+C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\proxy.rs:
+C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\web_context.rs:
+C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\webview2\mod.rs:
+C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\webview2\drag_drop.rs:
+C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wry-0.53.5\src\webview2\util.rs:

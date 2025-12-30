@@ -2,6 +2,38 @@
 import { World, BlockType } from '../../../types';
 import { TILE_SIZE, BLOCK_COLORS, isSolid } from '../../../constants';
 import { safeGetBlock } from '../physics';
+import { applyNormalMapLighting, drawGlow } from './ShaderEffects';
+
+// Performance: Cache für Zeit-Werte (wird einmal pro Frame gesetzt)
+let cachedTime: number = 0;
+export const setCachedTime = (time: number) => { cachedTime = time; };
+
+// Performance: Cache für Farbanpassungen (RGB-Werte statt Hex-Parsing)
+interface ColorCache {
+    r: number;
+    g: number;
+    b: number;
+}
+const colorCache = new Map<string, ColorCache>();
+
+// Performance: Gradienten-Caching entfernt - einfache rgba-Farben sind schneller
+
+// Performance: Cache für Noise-Werte (deterministisch basierend auf Block-Position)
+const noiseCache = new Map<string, number>();
+const getCachedNoise = (wx: number, wy: number, seed: number = 0): number => {
+    const key = `${wx}_${wy}_${seed}`;
+    let value = noiseCache.get(key);
+    if (value === undefined) {
+        value = Math.abs(Math.sin(wx * 12.9898 + wy * 78.233 + seed) * 43758.5453) % 1;
+        noiseCache.set(key, value);
+        // Limit cache size (max 5000 entries)
+        if (noiseCache.size > 5000) {
+            const firstKey = noiseCache.keys().next().value;
+            noiseCache.delete(firstKey);
+        }
+    }
+    return value;
+};
 
 /**
  * Get fire flicker effect value
@@ -24,34 +56,55 @@ export const drawDetailedBlock = (
     y: number,
     wx: number,
     wy: number,
-    baseColor: string
+    baseColor: string,
+    lightLevel: number = 1.0
 ): void => {
-    // 1. Base Fill
-    ctx.fillStyle = baseColor;
+    // 1. Base Fill mit Lichtanpassung
+    const adjustedColor = adjustColorForLight(baseColor, lightLevel);
+    ctx.fillStyle = adjustedColor;
     ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
 
-    // 2. Volume Bevel (Highlight & Shadow)
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.15)';
+    // 2. Verbesserte Volume Bevel (Performance: Einfache rgba-Farben statt Gradienten)
+    // Top highlight
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.2)';
     ctx.fillRect(x, y, TILE_SIZE, 2);
+    // Left highlight
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.15)';
     ctx.fillRect(x, y, 2, TILE_SIZE);
-
+    // Bottom shadow
     ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
     ctx.fillRect(x, y + TILE_SIZE - 2, TILE_SIZE, 2);
+    // Right shadow
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.2)';
     ctx.fillRect(x + TILE_SIZE - 2, y, 2, TILE_SIZE);
 
     // 3. High-Fidelity Details (Deterministic Procedural Generation)
-    const noise = Math.abs(Math.sin(wx * 12.9898 + wy * 78.233) * 43758.5453) % 1;
+    // Performance: Verwende gecachte Noise-Werte
+    const noise = getCachedNoise(wx, wy, 0);
 
-    // Stone types
+    // Stone types - verbesserte Details
     if (isStoneType(block)) {
-        ctx.fillStyle = "rgba(0,0,0,0.15)";
-        if (noise > 0.7) {
-            ctx.fillRect(x + 4, y + 4, 6, 2);
-            ctx.fillRect(x + 8, y + 2, 2, 6);
-        } else if (noise > 0.4) {
-            ctx.fillRect(x + 2, y + 10, 3, 3);
-            ctx.fillRect(x + 10, y + 4, 2, 2);
+        // Mehr Variationen für realistischere Steine
+        // Performance: Verwende gecachte Noise-Werte
+        const noise2 = getCachedNoise(wx, wy, 1);
+        const noise3 = getCachedNoise(wx, wy, 2);
+        
+        ctx.fillStyle = `rgba(0,0,0,${0.1 + noise * 0.1})`;
+        if (noise > 0.6) {
+            ctx.fillRect(x + 3, y + 3, 5, 2);
+            ctx.fillRect(x + 9, y + 2, 2, 5);
         }
+        if (noise2 > 0.5) {
+            ctx.fillRect(x + 2, y + 9, 3, 3);
+        }
+        if (noise3 > 0.6) {
+            ctx.fillRect(x + 11, y + 5, 2, 2);
+        }
+        
+        // Subtile Highlights für Tiefe
+        ctx.fillStyle = `rgba(255,255,255,${0.05 + noise * 0.05})`;
+        ctx.fillRect(x + 1, y + 1, 2, 1);
+        ctx.fillRect(x + 1, y + 1, 1, 2);
     } else if (block === BlockType.BRICK) {
         ctx.fillStyle = "rgba(0,0,0,0.3)";
         ctx.fillRect(x, y + 7, TILE_SIZE, 2);
@@ -59,22 +112,72 @@ export const drawDetailedBlock = (
         if (isOffset) ctx.fillRect(x + 7, y + 9, 2, 7);
         else ctx.fillRect(x + 7, y, 2, 7);
     } else if (block === BlockType.PLANKS) {
-        ctx.fillStyle = "rgba(0,0,0,0.1)";
+        // Verbesserte Holzmaserung
+        ctx.fillStyle = "rgba(0,0,0,0.12)";
         ctx.fillRect(x, y + 3, TILE_SIZE, 1);
         ctx.fillRect(x, y + 7, TILE_SIZE, 1);
         ctx.fillRect(x, y + 11, TILE_SIZE, 1);
+        // Subtile Maserung
+        // Performance: Verwende gecachte Noise-Werte
+        const woodNoise = getCachedNoise(wx, wy, 3);
+        if (woodNoise > 0.7) {
+            ctx.fillStyle = "rgba(139, 90, 43, 0.15)";
+            ctx.fillRect(x + 2, y + 1, TILE_SIZE - 4, 1);
+        }
     } else if (block === BlockType.DIRT || block === BlockType.GRASS) {
-        ctx.fillStyle = "rgba(0,0,0,0.1)";
-        if (noise > 0.5) ctx.fillRect(x + 2, y + 2, 4, 4);
-        if (noise < 0.3) ctx.fillRect(x + 8, y + 8, 4, 4);
-        if (noise > 0.8) ctx.fillRect(x + 10, y + 2, 2, 2);
+        // Mehr Variation für Erde/Gras
+        // Performance: Verwende gecachte Noise-Werte
+        const dirtNoise1 = getCachedNoise(wx, wy, 4);
+        const dirtNoise2 = getCachedNoise(wx, wy, 5);
+        
+        ctx.fillStyle = `rgba(0,0,0,${0.08 + dirtNoise1 * 0.08})`;
+        if (dirtNoise1 > 0.5) ctx.fillRect(x + 2, y + 2, 4, 4);
+        if (dirtNoise1 < 0.3) ctx.fillRect(x + 8, y + 8, 4, 4);
+        if (dirtNoise2 > 0.7) ctx.fillRect(x + 10, y + 2, 2, 2);
+        if (dirtNoise2 < 0.2) ctx.fillRect(x + 1, y + 10, 3, 3);
     }
 
     // Ore details
-    drawOreDetails(ctx, block, x, y);
+    drawOreDetails(ctx, block, x, y, lightLevel);
 
-    // 4. Connected Borders
+    // 4. Normal-Map-ähnliche Beleuchtung (simuliert 3D-Tiefe)
+    applyNormalMapLighting(ctx, x, y, TILE_SIZE, TILE_SIZE, 0.7, -0.7, 0.2 * lightLevel);
+
+    // 5. Connected Borders
     drawBlockBorders(ctx, world, block, x, y, wx, wy);
+};
+
+/**
+ * Passt eine Farbe basierend auf dem Lichtlevel an
+ * Performance: Cached RGB-Werte statt jedes Mal Hex-Parsing
+ */
+const adjustColorForLight = (color: string, lightLevel: number): string => {
+    // Cache-Lookup für RGB-Werte
+    let rgb = colorCache.get(color);
+    if (!rgb) {
+        const hex = color.replace('#', '');
+        rgb = {
+            r: parseInt(hex.substring(0, 2), 16),
+            g: parseInt(hex.substring(2, 4), 16),
+            b: parseInt(hex.substring(4, 6), 16)
+        };
+        colorCache.set(color, rgb);
+        // Limit cache size (max 1000 entries)
+        if (colorCache.size > 1000) {
+            const firstKey = colorCache.keys().next().value;
+            colorCache.delete(firstKey);
+        }
+    }
+    
+    // Multipliziere mit Lichtlevel (mindestens 0.1 für Sichtbarkeit)
+    const minLight = 0.1;
+    const effectiveLight = minLight + (lightLevel - minLight) * 0.9;
+    
+    const newR = Math.floor(rgb.r * effectiveLight);
+    const newG = Math.floor(rgb.g * effectiveLight);
+    const newB = Math.floor(rgb.b * effectiveLight);
+    
+    return `rgb(${newR}, ${newG}, ${newB})`;
 };
 
 /**
@@ -95,8 +198,9 @@ const isStoneType = (block: number): boolean => {
 /**
  * Draw ore-specific details and sparkles
  */
-const drawOreDetails = (ctx: CanvasRenderingContext2D, block: number, x: number, y: number): void => {
-    const time = Date.now();
+const drawOreDetails = (ctx: CanvasRenderingContext2D, block: number, x: number, y: number, lightLevel: number = 1.0): void => {
+    // Performance: Verwende gecachte Zeit statt Date.now()
+    const time = cachedTime;
 
     switch (block) {
         case BlockType.COAL_ORE:
@@ -117,9 +221,11 @@ const drawOreDetails = (ctx: CanvasRenderingContext2D, block: number, x: number,
             ctx.fillRect(x + 10, y + 10, 3, 3);
             ctx.fillStyle = "#ffffff";
             ctx.fillRect(x + 5, y + 5, 2, 2);
+            // Glow-Effekt für Gold
             if (time % 1000 < 100) {
                 ctx.fillStyle = "rgba(255,255,255,0.8)";
                 ctx.fillRect(x + 4, y + 4, 4, 4);
+                drawGlow(ctx, x + 4, y + 4, 4, 4, "#ffeb3b", 8, 0.3);
             }
             break;
         case BlockType.MITHRIL_ORE:
@@ -131,6 +237,7 @@ const drawOreDetails = (ctx: CanvasRenderingContext2D, block: number, x: number,
             if (time % 800 < 100) {
                 ctx.fillStyle = "rgba(200,255,255,0.9)";
                 ctx.fillRect(x + 5, y + 5, 2, 2);
+                drawGlow(ctx, x + 4, y + 4, 4, 4, "#00e5ff", 10, 0.4);
             }
             break;
         case BlockType.ADAMANTITE_ORE:
@@ -140,6 +247,7 @@ const drawOreDetails = (ctx: CanvasRenderingContext2D, block: number, x: number,
             if (time % 700 < 100) {
                 ctx.fillStyle = "rgba(255,200,255,0.9)";
                 ctx.fillRect(x + 4, y + 4, 2, 2);
+                drawGlow(ctx, x + 3, y + 3, 5, 5, "#e040fb", 12, 0.5);
             }
             break;
         case BlockType.DIAMOND_ORE:
@@ -148,9 +256,14 @@ const drawOreDetails = (ctx: CanvasRenderingContext2D, block: number, x: number,
             ctx.fillRect(x + 9, y + 9, 3, 3);
             ctx.fillStyle = "#ffffff";
             ctx.fillRect(x + 5, y + 5, 2, 2);
+            // Starker Glow für Diamanten
             if (time % 600 < 100) {
                 ctx.fillStyle = "rgba(200,255,255,0.9)";
                 ctx.fillRect(x + 4, y + 4, 4, 4);
+                drawGlow(ctx, x + 3, y + 3, 6, 6, "#00e5ff", 15, 0.6);
+            } else {
+                // Leichter permanenter Glow
+                drawGlow(ctx, x + 3, y + 3, 6, 6, "#00e5ff", 8, 0.2);
             }
             break;
         case BlockType.PLATINUM_ORE:
@@ -184,16 +297,15 @@ const drawBlockBorders = (
     wy: number
 ): void => {
     const borderThick = 2;
-    const time = Date.now() / 1000;
 
     // Check top
     if (wy > 0 && !isSolid(safeGetBlock(world, wx, wy - 1) || 0)) {
         if (block === BlockType.GRASS) {
-            const wind = Math.sin(time + wx * 0.1) * 2;
+            // Statische Grasbüschel ohne Wind-Effekt
             ctx.fillStyle = "#66bb6a";
-            ctx.fillRect(x + 2 + wind, y - 2, 2, 2);
-            ctx.fillRect(x + 6 + wind, y - 3, 2, 3);
-            ctx.fillRect(x + 12 + wind, y - 2, 2, 2);
+            ctx.fillRect(x + 2, y - 2, 2, 2);
+            ctx.fillRect(x + 6, y - 3, 2, 3);
+            ctx.fillRect(x + 12, y - 2, 2, 2);
             ctx.fillStyle = "rgba(0,0,0,0.2)";
             ctx.fillRect(x, y, TILE_SIZE, 3);
         } else {
@@ -235,12 +347,12 @@ export const drawSpecialBlock = (
     wx: number,
     wy: number
 ): boolean => {
-    const time = Date.now() / 1000;
+    // Performance: Verwende gecachte Zeit statt Date.now()
+    const time = cachedTime / 1000;
 
     switch (block) {
         case BlockType.WATER:
-            ctx.fillStyle = 'rgba(33, 150, 243, 0.6)';
-            ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+            drawWater(ctx, screenX, screenY, wx, wy);
             return true;
 
         case BlockType.SAPLING:
@@ -372,5 +484,40 @@ const drawDoor = (ctx: CanvasRenderingContext2D, x: number, y: number, isOpen: b
         ctx.fillStyle = '#ffc107';
         ctx.fillRect(x + TILE_SIZE - 6, y + 7, 2, 2);
     }
+};
+
+/**
+ * Zeichnet animiertes Wasser mit Wellen-Effekt
+ */
+const drawWater = (ctx: CanvasRenderingContext2D, x: number, y: number, wx: number, wy: number): void => {
+    // Performance: Verwende gecachte Zeit statt Date.now()
+    const time = cachedTime / 1000;
+    
+    // Basis-Wasserfarbe
+    ctx.fillStyle = 'rgba(33, 150, 243, 0.6)';
+    ctx.fillRect(x, y, 16, 16);
+    
+    // Wellen-Animation
+    const wave1 = Math.sin(time * 2 + wx * 0.3 + wy * 0.2) * 1.5;
+    const wave2 = Math.sin(time * 1.5 + wx * 0.2 + wy * 0.3) * 1;
+    
+    // Helle Wellenlinien
+    ctx.fillStyle = 'rgba(100, 200, 255, 0.4)';
+    ctx.fillRect(x, y + 4 + wave1, 16, 1);
+    ctx.fillRect(x, y + 8 + wave2, 16, 1);
+    ctx.fillRect(x, y + 12 + wave1 * 0.7, 16, 1);
+    
+    // Reflektionen (Lichtspiegelungen)
+    const reflection = Math.sin(time * 3 + wx * 0.4) * 0.5 + 0.5;
+    ctx.fillStyle = `rgba(255, 255, 255, ${0.1 + reflection * 0.15})`;
+    ctx.fillRect(x + 2, y + 2, 12, 2);
+    ctx.fillRect(x + 1, y + 6, 14, 1);
+    
+    // Tiefe (dunkler unten)
+    const depthGradient = ctx.createLinearGradient(x, y, x, y + 16);
+    depthGradient.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    depthGradient.addColorStop(1, 'rgba(0, 0, 0, 0.2)');
+    ctx.fillStyle = depthGradient;
+    ctx.fillRect(x, y, 16, 16);
 };
 

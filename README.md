@@ -10,11 +10,38 @@ View your app in AI Studio: https://ai.studio/apps/drive/1ni2AoqD4fh9M6YHyg1nbnG
 
 ## Run Locally
 
-**Prerequisites:**  Node.js
+### Web Version
 
+**Prerequisites:** Node.js
 
 1. Install dependencies:
-   `npm install`
+   ```bash
+   npm install
+   ```
 2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
 3. Run the app:
-   `npm run dev`
+   ```bash
+   npm run dev
+   ```
+
+### Desktop Version
+
+**Prerequisites:** 
+- Node.js
+- Rust (install from [rustup.rs](https://rustup.rs/))
+
+1. Install dependencies:
+   ```bash
+   npm install
+   ```
+2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
+3. Run the desktop app in development mode:
+   ```bash
+   npm run tauri:dev
+   ```
+4. Build the desktop app for production:
+   ```bash
+   npm run tauri:build
+   ```
+
+The build output will be in `src-tauri/target/release/bundle/` with installers for Windows, macOS, and Linux.

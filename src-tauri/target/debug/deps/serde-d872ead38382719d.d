@@ -1,0 +1,14 @@
+C:\Users\jgrae\projects\deepamph-lite\src-tauri\target\debug\deps\serde-d872ead38382719d.d: C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\lib.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\integer128.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\private\mod.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\private\de.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\private\ser.rs C:\Users\jgrae\projects\deepamph-lite\src-tauri\target\debug\build\serde-7176227cfad44f4b\out/private.rs
+
+C:\Users\jgrae\projects\deepamph-lite\src-tauri\target\debug\deps\libserde-d872ead38382719d.rlib: C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\lib.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\integer128.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\private\mod.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\private\de.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\private\ser.rs C:\Users\jgrae\projects\deepamph-lite\src-tauri\target\debug\build\serde-7176227cfad44f4b\out/private.rs
+
+C:\Users\jgrae\projects\deepamph-lite\src-tauri\target\debug\deps\libserde-d872ead38382719d.rmeta: C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\lib.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\integer128.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\private\mod.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\private\de.rs C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\private\ser.rs C:\Users\jgrae\projects\deepamph-lite\src-tauri\target\debug\build\serde-7176227cfad44f4b\out/private.rs
+
+C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\lib.rs:
+C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\integer128.rs:
+C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\private\mod.rs:
+C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\private\de.rs:
+C:\Users\jgrae\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.228\src\private\ser.rs:
+C:\Users\jgrae\projects\deepamph-lite\src-tauri\target\debug\build\serde-7176227cfad44f4b\out/private.rs:
+
+# env-dep:OUT_DIR=C:\\Users\\jgrae\\projects\\deepamph-lite\\src-tauri\\target\\debug\\build\\serde-7176227cfad44f4b\\out

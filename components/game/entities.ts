@@ -64,11 +64,12 @@ const updateMobAI = (
 
     switch (mob.type) {
         case 'rabbit':
+            // Langsamere Hasen-Bewegung
             if (Math.abs(mob.vy) < 0.1 && Math.random() > 0.990) {
-                mob.vy = -2.8;
-                mob.vx = (Math.random() - 0.5) * 1.5;
+                mob.vy = -1.8; // Reduziert von -2.8
+                mob.vx = (Math.random() - 0.5) * 0.8; // Reduziert von 1.5
             }
-            mob.vx *= 0.9;
+            mob.vx *= 0.92; // Langsamere Dämpfung
             mob.vy += GRAVITY;
             break;
 

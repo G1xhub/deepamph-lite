@@ -1,5 +1,5 @@
 import React, { useRef, useEffect, useCallback } from 'react';
-import { World, Player, BlockType, Item, ItemType, Particle, Cloud, Star, FloatingText, AppSettings, Mob } from '../types';
+import { World, Player, BlockType, Item, ItemType, Particle, Cloud, Star, FloatingText, AppSettings, Mob, NPC } from '../types';
 import { 
   TILE_SIZE, 
   BLOCK_COLORS,
@@ -23,6 +23,15 @@ import { getCachedLighting, invalidateLightingCache } from './game/lightingCache
 import { getMapImage, invalidateMapCache } from './game/mapCache';
 import { updateNPCs } from './game/entities';
 import { drawNPCs } from './game/renderers/NPCRenderer';
+import { isInViewport } from './game/physics';
+// Graphics improvements
+import { drawDetailedBlock as drawDetailedBlockRenderer, drawSpecialBlock, setCachedTime } from './game/renderers/BlockRenderer';
+import { ShaderPipeline, applyAmbientOcclusion } from './game/renderers/ShaderEffects';
+import { drawBackground } from './game/renderers/BackgroundRenderer';
+// Performance optimizations
+import { groupBlocksByType, renderBatchedBlocks, needsCustomRendering } from './game/renderers/BatchRenderer';
+import { getPerformanceMonitor } from './game/performanceMonitor';
+import { getSpriteAtlas } from './game/renderers/SpriteAtlas';
 
 interface GameCanvasProps {
   onInventoryUpdate: (player: Player) => void;
@@ -70,14 +79,20 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
   const clouds = useRef<Cloud[]>([]);
   const stars = useRef<Star[]>([]);
 
-  // Wind Animation State
-  const windOffset = useRef<number>(0);
-
   // Position Safety
   const lastValidPos = useRef<{x: number, y: number} | null>(null);
 
   // Performance optimization: Frame counter for throttling
   const frameCounter = useRef<number>(0);
+  
+  // Shader Pipeline für Post-Processing
+  const shaderPipelineRef = useRef<ShaderPipeline | null>(null);
+  
+  // Performance Monitor
+  const performanceMonitor = getPerformanceMonitor();
+  
+  // Guard flag to prevent multiple world generations
+  const worldGenerationStarted = useRef<boolean>(false);
 
   // Spawn Safety Helper
   const findSafeSpawn = (world: World) => {
@@ -94,98 +109,115 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
 
   // Initialize Game State
   useEffect(() => {
-    if (!worldRef.current) {
-        const initialWorld = generateWorld();
-        worldRef.current = initialWorld;
-        
-        // Initial spawn calculation
-        const spawn = findSafeSpawn(initialWorld);
-        lastValidPos.current = { ...spawn };
-
-        const initialInventory: Item[] = Array.from({ length: INVENTORY_SIZE }, (_, i) => {
-            if (i === 0) return { ...getItemDef(BlockType.WOOD_PICKAXE), id: BlockType.WOOD_PICKAXE, count: 1 } as Item;
-            if (i === 1) return { ...getItemDef(BlockType.WOOD_AXE), id: BlockType.WOOD_AXE, count: 1 } as Item;
-            if (i === 2) return { ...getItemDef(BlockType.TORCH), id: BlockType.TORCH, count: 10 } as Item;
-            return { id: BlockType.AIR, name: 'Empty', count: 0, type: ItemType.BLOCK };
-        });
-
-        playerRef.current = {
-            x: spawn.x,
-            y: spawn.y,
-            vx: 0,
-            vy: 0,
-            width: 24,  
-            height: 48, 
-            isGrounded: false,
-            facingRight: true,
-            inventory: initialInventory,
-            equipment: { head: null, body: null, legs: null },
-            selectedSlot: 0,
-            health: 100,
-            maxHealth: 100,
-            level: 1,
-            xp: 0,
-            xpToNextLevel: 100,
-            defense: 0,
-            attack: 0,
-            walkCycle: 0,
-            armAngle: 0,
-            wisdomShards: 0,
-            skills: { 
-                miningLuck: 0, 
-                miningSpeed: 0, 
-                agility: 0, 
-                defense: 0, 
-                strength: 0,
-                alchemy: 0,
-                brewing: 0
-            },
-            questProgress: {},
-            completedQuestIds: [],
-            mana: 50,
-            maxMana: 50,
-            selectedSpell: 0,
-            spells: [],
-            isFishing: false,
-            fishingTimer: 0,
-            fishingProgress: 0,
-            isTeleporting: false
-        };
-        onInventoryUpdate({...playerRef.current});
-
-        // Init Clouds & Stars
-        for (let i = 0; i < 20; i++) {
-            clouds.current.push({
-                x: Math.random() * window.innerWidth * 2,
-                y: Math.random() * 200,
-                width: 60 + Math.random() * 100,
-                speed: 0.1 + Math.random() * 0.2,
-                opacity: 0.4 + Math.random() * 0.4,
-                puffs: []
-            });
-        }
-        for (let i = 0; i < 150; i++) {
-            stars.current.push({
-                x: Math.random(),
-                y: Math.random() * 0.6, 
-                size: Math.random() * 2,
-                twinkleOffset: Math.random() * 100
-            });
+    // Guard: Only generate world once (even if component remounts)
+    if (worldRef.current || worldGenerationStarted.current) {
+        if (worldRef.current) {
+            console.log('World already exists, skipping generation');
+        } else {
+            console.log('World generation already started, waiting...');
         }
         
-        generateMapImage(initialWorld);
-    } else if (playerRef.current) {
         // If world exists but player has reset flag (-1), re-calculate spawn
-        if (playerRef.current.x === -1) {
-             const spawn = findSafeSpawn(worldRef.current);
-             playerRef.current.x = spawn.x;
-             playerRef.current.y = spawn.y;
-             playerRef.current.vx = 0;
-             playerRef.current.vy = 0;
-             lastValidPos.current = { ...spawn };
-             onInventoryUpdate({...playerRef.current});
+        if (playerRef.current && playerRef.current.x === -1) {
+            const spawn = findSafeSpawn(worldRef.current);
+            playerRef.current.x = spawn.x;
+            playerRef.current.y = spawn.y;
+            playerRef.current.vx = 0;
+            playerRef.current.vy = 0;
+            lastValidPos.current = { ...spawn };
+            onInventoryUpdate({...playerRef.current});
         }
+        return;
     }
+    
+    worldGenerationStarted.current = true;
+    console.log('Generating world...');
+    const startTime = performance.now();
+    const initialWorld = generateWorld();
+    const endTime = performance.now();
+    worldRef.current = initialWorld;
+    console.log(`World generated successfully in ${(endTime - startTime).toFixed(2)}ms`);
+    
+    // Initialize sprite atlas for performance
+    const spriteAtlas = getSpriteAtlas();
+    spriteAtlas.initialize(initialWorld);
+    
+    // Initial spawn calculation
+    const spawn = findSafeSpawn(initialWorld);
+    lastValidPos.current = { ...spawn };
+
+    const initialInventory: Item[] = Array.from({ length: INVENTORY_SIZE }, (_, i) => {
+        if (i === 0) return { ...getItemDef(BlockType.WOOD_PICKAXE), id: BlockType.WOOD_PICKAXE, count: 1 } as Item;
+        if (i === 1) return { ...getItemDef(BlockType.WOOD_AXE), id: BlockType.WOOD_AXE, count: 1 } as Item;
+        if (i === 2) return { ...getItemDef(BlockType.TORCH), id: BlockType.TORCH, count: 10 } as Item;
+        return { id: BlockType.AIR, name: 'Empty', count: 0, type: ItemType.BLOCK };
+    });
+
+    playerRef.current = {
+        x: spawn.x,
+        y: spawn.y,
+        vx: 0,
+        vy: 0,
+        width: 24,  
+        height: 48, 
+        isGrounded: false,
+        facingRight: true,
+        inventory: initialInventory,
+        equipment: { head: null, body: null, legs: null },
+        selectedSlot: 0,
+        health: 100,
+        maxHealth: 100,
+        level: 1,
+        xp: 0,
+        xpToNextLevel: 100,
+        defense: 0,
+        attack: 0,
+        walkCycle: 0,
+        armAngle: 0,
+        wisdomShards: 0,
+        skills: { 
+            miningLuck: 0, 
+            miningSpeed: 0, 
+            agility: 0, 
+            defense: 0, 
+            strength: 0,
+            alchemy: 0,
+            brewing: 0
+        },
+        questProgress: {},
+        completedQuestIds: [],
+        mana: 50,
+        maxMana: 50,
+        selectedSpell: 0,
+        spells: [],
+        isFishing: false,
+        fishingTimer: 0,
+        fishingProgress: 0,
+        isTeleporting: false
+    };
+    onInventoryUpdate({...playerRef.current});
+
+    // Init Clouds & Stars
+    for (let i = 0; i < 20; i++) {
+        clouds.current.push({
+            x: Math.random() * window.innerWidth * 2,
+            y: Math.random() * 200,
+            width: 60 + Math.random() * 100,
+            speed: 0.1 + Math.random() * 0.2,
+            opacity: 0.4 + Math.random() * 0.4,
+            puffs: []
+        });
+    }
+    for (let i = 0; i < 150; i++) {
+        stars.current.push({
+            x: Math.random(),
+            y: Math.random() * 0.6, 
+            size: Math.random() * 2,
+            twinkleOffset: Math.random() * 100
+        });
+    }
+    
+    generateMapImage(initialWorld);
   }, []);
 
   const generateMapImage = (world: World) => {
@@ -497,9 +529,6 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
         if (!player || !world || !canvas || !world.layers) return;
         if (isPaused) return;
 
-        // Wind Update
-        windOffset.current += 0.02;
-
         const tileX = Math.floor((player.x + player.width/2) / TILE_SIZE);
         const tileY = Math.floor((player.y + player.height/2) / TILE_SIZE);
         const inWater = safeGetBlock(world, tileX, tileY) === BlockType.WATER;
@@ -717,8 +746,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                                             lastMineTime.current = Date.now();
                                             lastSwingTime.current = Date.now();
 
-                                            // Invalidate caches when world changes
-                                            invalidateLightingCache();
+                                            // Invalidate caches when world changes (chunk-based)
+                                            invalidateLightingCache(mTileX * TILE_SIZE, mTileY * TILE_SIZE);
                                             invalidateMapCache();
 
                                             const doubleDrop = Math.random() < (player.skills?.miningLuck || 0) * 0.1;
@@ -882,8 +911,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                                             lastMineTime.current = Date.now();
                                             lastSwingTime.current = Date.now();
 
-                                            // Invalidate caches when world changes
-                                            invalidateLightingCache();
+                                            // Invalidate caches when world changes (chunk-based)
+                                            invalidateLightingCache(mTileX * TILE_SIZE, mTileY * TILE_SIZE);
                                             invalidateMapCache();
 
                                             addXp(2, mTileX * TILE_SIZE, mTileY * TILE_SIZE, true); // Skip immediate update
@@ -943,8 +972,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
         }
 
         // --- MOB UPDATE LOOP ---
+        // Performance: Use for-loop instead of forEach
         try {
-            world.mobs.forEach(mob => {
+            for (let i = 0; i < world.mobs.length; i++) {
+                const mob = world.mobs[i];
+                if (!mob) continue;
                 const stats = MOB_STATS[mob.type] || MOB_STATS['firefly'];
                 
                 // RABBIT AI
@@ -1177,7 +1209,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                     if (mob.vy > 0) mob.y = my * TILE_SIZE - (mob.type === 'rabbit' ? 12 : 16); 
                     mob.vy = 0;
                 }
-            });
+            }
         } catch(e) { /* ignore mob error */ }
 
         // --- DYNAMIC WORLD EVENTS ---
@@ -1191,8 +1223,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
         
         // --- CROP UPDATE LOOP ---
         // Update crops every 5 frames
+        // Performance: Use for-loop instead of forEach
         if (frameCounter.current % 5 === 0) {
-            world.crops.forEach(crop => {
+            for (let i = 0; i < world.crops.length; i++) {
+                const crop = world.crops[i];
+                if (!crop) continue;
                 crop.growthTimer++;
                 // Grow every 300 ticks (5 seconds at 60fps)
                 if (crop.growthTimer > 300) {
@@ -1201,7 +1236,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                         crop.growthStage++;
                     }
                 }
-            });
+            }
         }
         
         // --- FISHING UPDATE LOOP ---
@@ -1289,8 +1324,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
         }
         
         // --- BOSS UPDATE LOOP ---
+        // Performance: Use for-loop instead of forEach
         try {
-            world.bosses.forEach(boss => {
+            for (let i = 0; i < world.bosses.length; i++) {
+                const boss = world.bosses[i];
+                if (!boss) continue;
                 const dx = (player.x + player.width/2) - boss.x;
                 const dy = (player.y + player.height/2) - boss.y;
                 const dist = Math.sqrt(dx*dx + dy*dy);
@@ -1352,7 +1390,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                     if (boss.vy > 0) boss.y = by * TILE_SIZE - 32;
                     boss.vy = 0;
                 }
-            });
+            }
         } catch(e) { /* ignore boss error */ }
         
         // --- SPAWN NEW Mobs ---
@@ -1401,13 +1439,17 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
             if (c.y > canvas.height) confettiRef.current.splice(i, 1);
         }
         
-        clouds.current.forEach(c => {
+        // Performance: Use for-loop instead of forEach
+        const cloudsArray = clouds.current;
+        for (let i = 0; i < cloudsArray.length; i++) {
+            const c = cloudsArray[i];
+            if (!c) continue;
             c.x += c.speed;
             if (c.x > canvas.width + 100) {
                 c.x = -150;
                 c.y = Math.random() * 200;
             }
-        });
+        }
 
         world.time += 0.25; 
         if (world.time >= 1440) world.time = 0;
@@ -1491,13 +1533,17 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
 
       if (starOpacity > 0) {
           ctx.fillStyle = `rgba(255, 255, 255, ${starOpacity})`;
-          stars.current.forEach(star => {
+          // Performance: Use for-loop instead of forEach
+          const starsArray = stars.current;
+          for (let i = 0; i < starsArray.length; i++) {
+              const star = starsArray[i];
+              if (!star) continue;
               const flicker = Math.sin((Date.now() / 200) + star.twinkleOffset) * 0.3 + 0.7;
               ctx.globalAlpha = starOpacity * flicker;
               ctx.beginPath();
               ctx.arc(star.x * width, star.y * height, star.size, 0, Math.PI * 2);
               ctx.fill();
-          });
+          }
           ctx.globalAlpha = 1.0;
       }
 
@@ -1532,11 +1578,15 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
       }
 
       ctx.fillStyle = `rgba(255, 255, 255, ${time > 300 && time < 1100 ? 0.6 : 0.2})`;
-      clouds.current.forEach(cloud => {
+      // Performance: Use for-loop instead of forEach
+      const cloudsArray = clouds.current;
+      for (let i = 0; i < cloudsArray.length; i++) {
+          const cloud = cloudsArray[i];
+          if (!cloud) continue;
           ctx.beginPath();
           ctx.ellipse(cloud.x, cloud.y, cloud.width, 30, 0, 0, Math.PI * 2);
           ctx.fill();
-      });
+      }
 
       // --- IMPROVED MOUNTAIN RENDERING ---
       // Uses vertical strips for 100% stability (no lineTo crashes)
@@ -1831,7 +1881,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
 
   const drawParticles = (ctx: CanvasRenderingContext2D, cameraX: number, cameraY: number) => {
       if (!settings.particlesEnabled) return;
-      particles.current.forEach(p => {
+      // Performance: Use for-loop instead of forEach
+      const particlesArray = particles.current;
+      for (let i = 0; i < particlesArray.length; i++) {
+          const p = particlesArray[i];
+          if (!p) continue;
           // If particle color implies emission (bright colors), draw with screen blend
           const isEmissive = p.color === '#ff5722' || p.color === '#ffeb3b' || p.color === '#00e5ff';
           
@@ -1845,18 +1899,22 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
               ctx.fillStyle = p.color;
               ctx.fillRect(p.x - cameraX, p.y - cameraY, 4, 4);
           }
-      });
+      }
   };
 
   const drawFloatingText = (ctx: CanvasRenderingContext2D, cameraX: number, cameraY: number) => {
       ctx.font = '10px "Press Start 2P"';
       ctx.textAlign = 'center';
-      floatingTexts.current.forEach(t => {
+      // Performance: Use for-loop instead of forEach
+      const texts = floatingTexts.current;
+      for (let i = 0; i < texts.length; i++) {
+          const t = texts[i];
+          if (!t) continue;
           ctx.fillStyle = 'black';
           ctx.fillText(t.text, t.x - cameraX + 2, t.y - cameraY + 2); // Shadow
           ctx.fillStyle = t.color;
           ctx.fillText(t.text, t.x - cameraX, t.y - cameraY);
-      });
+      }
   };
   
   const drawMiniMap = (ctx: CanvasRenderingContext2D, width: number, player: Player, world: World) => {
@@ -1914,177 +1972,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
       ctx.fillText("World Map", width/2, 50);
   };
 
-  const drawDetailedBlock = (
-    ctx: CanvasRenderingContext2D, 
-    world: World,
-    block: number, 
-    x: number, 
-    y: number, 
-    wx: number, 
-    wy: number, 
-    baseColor: string
-  ) => {
-      // 1. Base Fill
-      ctx.fillStyle = baseColor;
-      ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
-      
-      // 2. Volume Bevel (Highlight & Shadow)
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.15)';
-      ctx.fillRect(x, y, TILE_SIZE, 2);
-      ctx.fillRect(x, y, 2, TILE_SIZE);
-      
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
-      ctx.fillRect(x, y + TILE_SIZE - 2, TILE_SIZE, 2);
-      ctx.fillRect(x + TILE_SIZE - 2, y, 2, TILE_SIZE);
-
-      // 3. High-Fidelity Details (Deterministic Procedural Generation)
-      const noise = Math.abs(Math.sin(wx * 12.9898 + wy * 78.233) * 43758.5453) % 1;
-      
-      if (block === BlockType.STONE || block === BlockType.COAL_ORE || block === BlockType.IRON_ORE || block === BlockType.GOLD_ORE || block === BlockType.MITHRIL_ORE || block === BlockType.ADAMANTITE_ORE || block === BlockType.DIAMOND_ORE || block === BlockType.PLATINUM_ORE || block === BlockType.OBSIDIAN) {
-           // Stone Rocks / Cracks - USING RECTANGLES TO PREVENT TRIANGLE GLITCHES
-           ctx.fillStyle = "rgba(0,0,0,0.15)";
-           if (noise > 0.7) {
-               ctx.fillRect(x + 4, y + 4, 6, 2);
-               ctx.fillRect(x + 8, y + 2, 2, 6);
-           } else if (noise > 0.4) {
-               ctx.fillRect(x + 2, y + 10, 3, 3);
-               ctx.fillRect(x + 10, y + 4, 2, 2);
-           }
-      } 
-      else if (block === BlockType.BRICK) {
-          ctx.fillStyle = "rgba(0,0,0,0.3)";
-          ctx.fillRect(x, y + 7, TILE_SIZE, 2);
-          const isOffset = (wy % 2 === 0);
-          if (isOffset) ctx.fillRect(x + 7, y + 9, 2, 7);
-          else ctx.fillRect(x + 7, y, 2, 7);
-      }
-      else if (block === BlockType.PLANKS) {
-          ctx.fillStyle = "rgba(0,0,0,0.1)";
-          ctx.fillRect(x, y + 3, TILE_SIZE, 1);
-          ctx.fillRect(x, y + 7, TILE_SIZE, 1);
-          ctx.fillRect(x, y + 11, TILE_SIZE, 1);
-      }
-      else if (block === BlockType.DIRT || block === BlockType.GRASS) {
-          // Clumpy Dirt Texture
-          ctx.fillStyle = "rgba(0,0,0,0.1)";
-          if (noise > 0.5) ctx.fillRect(x + 2, y + 2, 4, 4);
-          if (noise < 0.3) ctx.fillRect(x + 8, y + 8, 4, 4);
-          if (noise > 0.8) ctx.fillRect(x + 10, y + 2, 2, 2);
-      }
-
-      // -- Ore Specs & Sparkle --
-      if (block === BlockType.COAL_ORE) {
-            ctx.fillStyle = "#212121";
-            ctx.fillRect(x + 4, y + 4, 4, 4);
-            ctx.fillRect(x + 10, y + 10, 3, 3);
-      }
-      else if (block === BlockType.IRON_ORE) {
-            ctx.fillStyle = "#d7ccc8";
-            ctx.fillRect(x + 4, y + 4, 4, 4);
-            ctx.fillRect(x + 10, y + 10, 3, 3);
-            ctx.fillStyle = "#ffffff"; 
-            ctx.fillRect(x + 5, y + 5, 1, 1);
-      }
-      else if (block === BlockType.GOLD_ORE) {
-            ctx.fillStyle = "#ffeb3b";
-            ctx.fillRect(x + 4, y + 4, 4, 4);
-            ctx.fillRect(x + 10, y + 10, 3, 3);
-            ctx.fillStyle = "#ffffff"; 
-            ctx.fillRect(x + 5, y + 5, 2, 2);
-            if (Date.now() % 1000 < 100) { 
-                ctx.fillStyle = "rgba(255,255,255,0.8)";
-                ctx.fillRect(x + 4, y + 4, 4, 4);
-            }
-      }
-      else if (block === BlockType.MITHRIL_ORE) {
-            ctx.fillStyle = "#00e5ff";
-            ctx.fillRect(x + 4, y + 4, 4, 4);
-            ctx.fillRect(x + 8, y + 8, 3, 3);
-            ctx.fillStyle = "#ffffff";
-            ctx.fillRect(x + 5, y + 5, 1, 1);
-            if (Date.now() % 800 < 100) { 
-                ctx.fillStyle = "rgba(200,255,255,0.9)";
-                ctx.fillRect(x + 5, y + 5, 2, 2);
-            }
-      }
-      else if (block === BlockType.ADAMANTITE_ORE) {
-            ctx.fillStyle = "#e040fb";
-            ctx.fillRect(x + 3, y + 3, 5, 5);
-            ctx.fillRect(x + 9, y + 9, 3, 3);
-            if (Date.now() % 700 < 100) { 
-                ctx.fillStyle = "rgba(255,200,255,0.9)";
-                ctx.fillRect(x + 4, y + 4, 2, 2);
-            }
-      }
-      else if (block === BlockType.DIAMOND_ORE) {
-            ctx.fillStyle = "#00e5ff";
-            ctx.fillRect(x + 3, y + 3, 6, 6);
-            ctx.fillRect(x + 9, y + 9, 3, 3);
-            ctx.fillStyle = "#ffffff";
-            ctx.fillRect(x + 5, y + 5, 2, 2);
-            if (Date.now() % 600 < 100) { 
-                ctx.fillStyle = "rgba(200,255,255,0.9)";
-                ctx.fillRect(x + 4, y + 4, 4, 4);
-            }
-      }
-      else if (block === BlockType.PLATINUM_ORE) {
-            ctx.fillStyle = "#e5e5e5";
-            ctx.fillRect(x + 3, y + 3, 5, 5);
-            ctx.fillRect(x + 9, y + 9, 3, 3);
-            ctx.fillStyle = "#ffffff";
-            ctx.fillRect(x + 4, y + 4, 1, 1);
-            ctx.fillRect(x + 6, y + 6, 1, 1);
-      }
-      else if (block === BlockType.OBSIDIAN) {
-            ctx.fillStyle = "#1a1a2e";
-            ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
-            ctx.fillStyle = "rgba(100, 50, 150, 0.3)";
-            ctx.fillRect(x + 2, y + 2, 4, 4);
-            ctx.fillRect(x + 10, y + 10, 2, 2);
-      }
-
-      // 4. Connected Borders (Outline to Air)
-      const borderThick = 2;
-      
-      // Check top
-      if (wy > 0 && !isSolid(safeGetBlock(world, wx, wy-1) || 0)) {
-            // Grass Tuft Overhang logic
-            if (block === BlockType.GRASS) {
-                 const time = Date.now() / 1000;
-                 const wind = Math.sin(time + wx * 0.1) * 2; 
-                 // Draw organic grass tufts growing up
-                 ctx.fillStyle = "#66bb6a"; 
-                 ctx.fillRect(x + 2 + wind, y - 2, 2, 2);
-                 ctx.fillRect(x + 6 + wind, y - 3, 2, 3);
-                 ctx.fillRect(x + 12 + wind, y - 2, 2, 2);
-                 
-                 // Drop shadow under overhang
-                 ctx.fillStyle = "rgba(0,0,0,0.2)";
-                 ctx.fillRect(x, y, TILE_SIZE, 3); 
-            } else {
-                 ctx.fillStyle = 'rgba(0, 0, 0, 0.3)';
-                 ctx.fillRect(x, y, TILE_SIZE, borderThick);
-                 ctx.fillStyle = "rgba(255,255,255,0.05)";
-                 ctx.fillRect(x, y, TILE_SIZE, 1);
-            }
-      }
-
-      // Check bottom
-      if (wy < world.height - 1 && !isSolid(safeGetBlock(world, wx+1, wy) || 0)) {
-            ctx.fillStyle = 'rgba(0, 0, 0, 0.3)';
-            ctx.fillRect(x, y + TILE_SIZE - borderThick, TILE_SIZE, borderThick);
-      }
-      // Check left
-      if (wx > 0 && !isSolid(safeGetBlock(world, wx-1, wy) || 0)) {
-            ctx.fillStyle = 'rgba(0, 0, 0, 0.3)';
-            ctx.fillRect(x, y, borderThick, TILE_SIZE);
-      }
-      // Check right
-      if (wx < world.width - 1 && !isSolid(safeGetBlock(world, wx+1, wy) || 0)) {
-            ctx.fillStyle = 'rgba(0, 0, 0, 0.3)';
-            ctx.fillRect(x + TILE_SIZE - borderThick, y, borderThick, TILE_SIZE);
-      }
-  };
+  // drawDetailedBlock wurde entfernt - jetzt wird die verbesserte Version aus BlockRenderer verwendet
 
   const draw = useCallback(() => {
     try {
@@ -2101,6 +1989,15 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
             ctx.fillRect(0, 0, canvas.width || window.innerWidth, canvas.height || window.innerHeight);
             return;
         }
+
+        // Performance: Cache Zeit einmal pro Frame
+        const currentTime = Date.now();
+        setCachedTime(currentTime);
+        const currentTimeSeconds = currentTime / 1000;
+        
+        // Update performance monitor
+        performanceMonitor.update(currentTime);
+        performanceMonitor.resetMetrics();
 
         // Force sanitize camera inputs just in case
         if (!Number.isFinite(player.x)) player.x = 0;
@@ -2131,6 +2028,40 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
 
         drawBackground(ctx, effectiveWidth, effectiveHeight, world, cameraX, cameraY);
 
+        // Performance: Batch rendering for standard blocks
+        const batches = groupBlocksByType(world, lighting, cameraX, cameraY, effectiveWidth, effectiveHeight);
+        
+        // Debug: Check if batches have blocks
+        let totalBlocksInBatches = 0;
+        for (const [blockType, batch] of batches) {
+            totalBlocksInBatches += batch.positions.length;
+        }
+        if (totalBlocksInBatches === 0 && batches.size > 0) {
+            console.warn('Batches exist but have no positions!');
+        }
+        
+        const blocksRendered = renderBatchedBlocks(ctx, world, batches);
+        performanceMonitor.blocksRendered = blocksRendered;
+        
+        // Debug: Log if no blocks rendered
+        if (blocksRendered === 0 && totalBlocksInBatches > 0) {
+            console.warn('No blocks rendered despite batches having positions!', {
+                batchesSize: batches.size,
+                totalBlocksInBatches
+            });
+        }
+        
+        // Track which blocks were rendered in batch (for skipping in the detailed render loop)
+        const renderedInBatch = new Set<string>();
+        for (const [blockType, batch] of batches) {
+            if (!needsCustomRendering(blockType)) {
+                for (const pos of batch.positions) {
+                    renderedInBatch.add(`${pos.wx},${pos.wy}`);
+                }
+            }
+        }
+
+        // Render custom blocks and walls that need special handling
         for (let ly = 0; ly < lighting.height; ly++) {
             for (let lx = 0; lx < lighting.width; lx++) {
                 const wx = (lighting.startX + lx) | 0;
@@ -2142,7 +2073,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                 const screenX = (wx * TILE_SIZE - cameraX) | 0;
                 const screenY = (wy * TILE_SIZE - cameraY) | 0;
                 
+                // Enhanced frustum culling
                 if (screenX < -TILE_SIZE || screenX > effectiveWidth || screenY < -TILE_SIZE || screenY > effectiveHeight) continue;
+                
+                // Skip blocks that were already rendered in batch
+                if (block && block !== BlockType.AIR && !needsCustomRendering(block) && renderedInBatch.has(`${wx},${wy}`)) continue;
 
                 // --- BACKGROUND WALL RENDERING ---
                 if (wall !== BlockType.AIR && block === BlockType.AIR) {
@@ -2220,8 +2155,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                         ctx.fillRect(screenX + offX + 3, screenY + offY, 2, 6);
                         
                         // Flame
-                        const time = Date.now() / 1000;
-                        const flicker = getFireFlicker(time, wx * 10 + wy);
+                        // Performance: Verwende gecachte Zeit
+                        const flicker = getFireFlicker(currentTimeSeconds, wx * 10 + wy);
                         ctx.fillStyle = '#ff3d00';
                         ctx.fillRect(screenX + offX + 3, screenY + offY - 2, 2, 2);
 
@@ -2258,8 +2193,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                     }
                     
                     if (block === BlockType.TORCH) {
-                        const time = Date.now() / 1000;
-                        const flicker = getFireFlicker(time, wx * 5 + wy);
+                        // Performance: Verwende gecachte Zeit
+                        const flicker = getFireFlicker(currentTimeSeconds, wx * 5 + wy);
                         
                         // Stick
                         ctx.fillStyle = '#8d6e63'; 
@@ -2306,8 +2241,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                         continue;
                     }
                     if (block === BlockType.GLOW_TULIP) {
-                        const time = Date.now() / 1000;
-                        const flicker = Math.sin(time * 2) * 0.2 + 1.0;
+                        // Performance: Verwende gecachte Zeit
+                        const flicker = Math.sin(currentTimeSeconds * 2) * 0.2 + 1.0;
                         
                         ctx.fillStyle = '#00e5ff';
                         ctx.fillRect(screenX + 6, screenY + 8, 4, 4);
@@ -2343,8 +2278,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                         ctx.fillStyle = '#424242';
                         ctx.fillRect(screenX + 2, screenY + 2, 12, 12);
                         // Fire glow
-                        const time = Date.now() / 1000;
-                        const flicker = getFireFlicker(time, wx * 5 + wy);
+                        // Performance: Verwende gecachte Zeit
+                        const flicker = getFireFlicker(currentTimeSeconds, wx * 5 + wy);
                         ctx.fillStyle = `rgba(255, 100, 0, ${0.3 * flicker})`;
                         ctx.fillRect(screenX + 4, screenY + 10, 8, 4);
                         continue;
@@ -2399,8 +2334,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                         continue;
                     }
                     if (block === BlockType.LAVA) {
-                        const time = Date.now() / 1000;
-                        const flicker = getFireFlicker(time, wx * 5 + wy);
+                        // Performance: Verwende gecachte Zeit
+                        const flicker = getFireFlicker(currentTimeSeconds, wx * 5 + wy);
                         ctx.fillStyle = `rgba(255, 69, 0, ${0.8 + flicker * 0.2})`;
                         ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
                         ctx.fillStyle = '#ff4500';
@@ -2434,8 +2369,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                         ctx.fillStyle = '#8e24aa';
                         ctx.fillRect(screenX + 2, screenY + 2, 12, 12);
                         // Magic glow
-                        const time = Date.now() / 1000;
-                        const glow = Math.sin(time * 3) * 0.3 + 0.7;
+                        // Performance: Verwende gecachte Zeit
+                        const glow = Math.sin(currentTimeSeconds * 3) * 0.3 + 0.7;
                         ctx.fillStyle = `rgba(156, 39, 176, ${0.4 * glow})`;
                         ctx.fillRect(screenX + 4, screenY + 4, 8, 8);
                         continue;
@@ -2525,17 +2460,15 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                     }
                     
                     if (block === BlockType.OAK_LEAVES || block === BlockType.PINE_LEAVES || block === BlockType.BEECH_LEAVES) {
-                        const time = Date.now() / 1000;
-                        const sway = Math.sin(time + wy * 0.2) * 2;
-                        
+                        // Statische Blätter ohne Wind-Effekt
                         ctx.fillStyle = baseColor;
                         ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
                         ctx.fillStyle = "rgba(255,255,255,0.1)";
                         ctx.beginPath();
-                        ctx.arc(screenX + 4 + sway, screenY + 4, 4, 0, Math.PI*2);
+                        ctx.arc(screenX + 4, screenY + 4, 4, 0, Math.PI*2);
                         ctx.fill();
                         ctx.beginPath();
-                        ctx.arc(screenX + 10 - sway, screenY + 10, 3, 0, Math.PI*2);
+                        ctx.arc(screenX + 10, screenY + 10, 3, 0, Math.PI*2);
                         ctx.fill();
                         continue;
                     }
@@ -2550,7 +2483,19 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                          continue;
                     }
 
-                    drawDetailedBlock(ctx, world, block, screenX, screenY, wx, wy, baseColor);
+                    // Get light level for this block
+                    const lx = wx - lighting.startX;
+                    const ly = wy - lighting.startY;
+                    const lightIndex = ly * lighting.width + lx;
+                    const lightLevel = (lightIndex >= 0 && lightIndex < lighting.lightMap.length) 
+                        ? lighting.lightMap[lightIndex] 
+                        : 1.0;
+                    
+                    // Use special block renderer if applicable
+                    if (!drawSpecialBlock(ctx, block, screenX, screenY, wx, wy)) {
+                        // Use improved detailed block renderer
+                        drawDetailedBlockRenderer(ctx, world, block, screenX, screenY, wx, wy, baseColor, lightLevel);
+                    }
                 }
             }
         }
@@ -2597,7 +2542,16 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
         drawParticles(ctx, cameraX, cameraY);
         
         // Draw Bosses
-        world.bosses.forEach(boss => {
+        // Performance: Use for-loop instead of forEach
+        for (let i = 0; i < world.bosses.length; i++) {
+            const boss = world.bosses[i];
+            if (!boss) continue;
+            
+            // Frustum Culling: Skip bosses outside viewport
+            if (!isInViewport(boss.x, boss.y, 32, 32, cameraX, cameraY, effectiveWidth, effectiveHeight)) {
+                continue;
+            }
+            
             const bx = boss.x - cameraX;
             const by = boss.y - cameraY;
             
@@ -2620,13 +2574,16 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                 ctx.fillRect(bx + 12, by + 8, 2, 2);
                 ctx.fillRect(bx + 18, by + 8, 2, 2);
             }
-        });
+        }
         
         // Draw NPCs
         drawNPCs(ctx, world.npcs, cameraX, cameraY, canvas.width, canvas.height);
         
         // Draw Crops
-        world.crops.forEach(crop => {
+        // Performance: Use for-loop instead of forEach
+        for (let i = 0; i < world.crops.length; i++) {
+            const crop = world.crops[i];
+            if (!crop) continue;
             const cx = crop.x * TILE_SIZE - cameraX;
             const cy = crop.y * TILE_SIZE - cameraY;
             
@@ -2650,9 +2607,21 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                     ctx.fillRect(cx + 2, cy + TILE_SIZE - height - 6, 12, 6);
                 }
             }
-        });
+        }
         
-        world.mobs.forEach(mob => {
+        // Performance: Use for-loop instead of forEach
+        for (let i = 0; i < world.mobs.length; i++) {
+            const mob = world.mobs[i];
+            if (!mob) continue;
+            
+            // Frustum Culling: Skip mobs outside viewport
+            // Most mobs are 16x16, but some are larger (e.g., ghast, enderman)
+            const mobWidth = mob.type === 'ghast' ? 20 : mob.type === 'enderman' ? 16 : 16;
+            const mobHeight = mob.type === 'ghast' ? 20 : mob.type === 'enderman' ? 16 : 16;
+            if (!isInViewport(mob.x, mob.y, mobWidth, mobHeight, cameraX, cameraY, effectiveWidth, effectiveHeight)) {
+                continue;
+            }
+            
             const mx = mob.x - cameraX;
             const my = mob.y - cameraY;
             
@@ -2801,7 +2770,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
                 ctx.arc(mx + 8, my + 10, 3, 0, Math.PI);
                 ctx.stroke();
             }
-        });
+        }
 
         drawFloatingText(ctx, cameraX, cameraY);
 
@@ -2866,7 +2835,30 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
             }
         }
         
-        ctx.restore(); 
+        ctx.restore();
+        
+        // Post-Processing: Shader-Effekte (nach ctx.restore(), auf Screen Space)
+        // Conditional based on performance
+        const usePostProcessing = settings.particlesEnabled && performanceMonitor.shouldUsePostProcessing();
+        if (usePostProcessing) {
+            // Initialisiere Shader-Pipeline falls nötig
+            if (!shaderPipelineRef.current) {
+                shaderPipelineRef.current = new ShaderPipeline(canvas.width, canvas.height);
+            }
+            
+            // Resize falls nötig
+            if (shaderPipelineRef.current.offscreenCanvas.width !== canvas.width || 
+                shaderPipelineRef.current.offscreenCanvas.height !== canvas.height) {
+                shaderPipelineRef.current.resize(canvas.width, canvas.height);
+            }
+            
+            // Kopiere aktuellen Frame auf Offscreen-Canvas
+            const offscreenCtx = shaderPipelineRef.current.begin();
+            offscreenCtx.drawImage(canvas, 0, 0);
+            
+            // Wende Post-Processing an (Bloom, Color Grading, Vignette)
+            shaderPipelineRef.current.end(ctx, world, true, true, true);
+        } 
 
         // Render Confetti (Overlay, Screen Space)
         confettiRef.current.forEach(c => {
@@ -2876,6 +2868,19 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ onInventoryUpdate, onLev
 
         drawMiniMap(ctx, canvas.width, player, world);
         drawFullMap(ctx, canvas.width, canvas.height, player, world);
+        
+        // Performance: Display FPS counter (top-right corner)
+        if (settings.showFPS !== false) {
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+            ctx.fillRect(canvas.width - 100, 10, 90, 30);
+            ctx.fillStyle = performanceMonitor.currentFPS >= 50 ? '#00ff00' : 
+                           performanceMonitor.currentFPS >= 30 ? '#ffff00' : '#ff0000';
+            ctx.font = '14px monospace';
+            ctx.fillText(`FPS: ${performanceMonitor.currentFPS}`, canvas.width - 95, 30);
+            ctx.fillStyle = '#ffffff';
+            ctx.font = '10px monospace';
+            ctx.fillText(`Blocks: ${performanceMonitor.blocksRendered}`, canvas.width - 95, 45);
+        }
     } catch (e) {
         console.warn("Render loop error caught", e);
     }

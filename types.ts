@@ -366,7 +366,7 @@ export interface World {
   npcs: NPC[];
   time: number; // 0 to 1440 (minutes in a day)
   crops: Crop[]; // Farming crops with growth state
-  dungeons: Dungeon[];
+  dungeons: Dungeon[]; // Dungeon structures
   portals: Portal[]; // Teleporter portals
 }
 
@@ -471,6 +471,26 @@ export interface NPC {
 export interface Trade {
     give: { id: BlockType | number; count: number };
     receive: { id: BlockType | number; count: number };
+}
+
+export interface DungeonRoom {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    type: 'normal' | 'treasure' | 'boss';
+}
+
+export interface Dungeon {
+    id: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    roomCount: number;
+    cleared: boolean;
+    bossRoom: { x: number; y: number; width: number; height: number };
+    rooms: DungeonRoom[];
 }
 
 export interface Enchantment {
