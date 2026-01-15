@@ -13,7 +13,7 @@ export enum BlockType {
   OAK_LEAVES = 5,
   PINE_LEAVES = 51,
   BEECH_LEAVES = 52,
-  
+
   SAND = 6,
   COAL_ORE = 7,
   IRON_ORE = 8,
@@ -23,7 +23,7 @@ export enum BlockType {
   BRICK = 11,
   TORCH = 12,
   SAPLING = 13,
-  
+
   // Furniture / Assets
   WORKBENCH = 20,
   TABLE = 21,
@@ -96,7 +96,7 @@ export enum BlockType {
   ANVIL = 600,
   FURNACE = 601,
   ENCHANTING_TABLE = 602,
-  
+
   // Farming
   FARMLAND = 603,
   WHEAT_SEEDS = 604,
@@ -105,13 +105,13 @@ export enum BlockType {
   CARROT = 607,
   POTATO_SEEDS = 608,
   POTATO = 609,
-  
+
   // Fishing
   FISH = 610,
   SALMON = 611,
   TUNA = 612,
   CLOWNFISH = 613,
-  
+
   // New Biome Blocks
   CACTUS = 614,
   SNOW_BLOCK = 616,
@@ -123,26 +123,26 @@ export enum BlockType {
   JUNGLE_LOG = 622,
   JUNGLE_LEAVES = 623,
   BAMBOO = 624,
-  
+
   // New Mob Drops
   GUNPOWDER = 625,
   ENDER_PEARL = 626,
   GHAST_TEAR = 627,
-  
+
   // Enchanting Materials
   LAPIS_LAZULI = 628,
-  
+
   // Dungeon Blocks
   DUNGEON_BRICK = 629,
   DUNGEON_DOOR = 630,
   DUNGEON_CHEST = 631,
   DUNGEON_SPAWNER = 632,
-  
+
   // Portal Blocks
   PORTAL_FRAME = 633,
   PORTAL = 634,
   ENDER_PORTAL_FRAME = 635,
-  
+
   // New Tools & Items
   SHOVEL = 636,
   HOE = 637,
@@ -158,26 +158,26 @@ export enum BlockType {
   NETHERITE_SWORD = 647,
   NETHERITE_PICKAXE = 648,
   NETHERITE_AXE = 649,
-  
+
   // Food Items
   BREAD = 650,
   COOKED_FISH = 651,
   COOKED_SALMON = 652,
   APPLE = 653,
   GOLDEN_APPLE = 654,
-  
+
   // Potions & Scrolls
   POTION_STRENGTH = 655,
   POTION_INVISIBILITY = 656,
   SCROLL_TELEPORT = 657,
   SCROLL_FIREBALL = 658,
-  
+
   // New Crafting Stations
   BREWING_STAND = 659,
   SMITHING_TABLE = 660,
   LOOM = 661,
   CARTOGRAPHY_TABLE = 662,
-  
+
   // Materials for Crafting Stations
   BLAZE_ROD = 663,
   STRING = 664,
@@ -247,13 +247,13 @@ export interface Equipment {
 
 export interface PlayerSkills {
   // Gathering
-  miningSpeed: number; 
-  miningLuck: number; 
-  
+  miningSpeed: number;
+  miningLuck: number;
+
   // Combat
   strength: number;
   defense: number;
-  
+
   // Magic / Utility
   agility: number;
   alchemy: number;
@@ -286,6 +286,12 @@ export interface Player {
   isGrounded: boolean;
   facingRight: boolean;
   inventory: Item[];
+  inventoryUpgrades?: {
+    backpackLevel: number;
+    hotbarSize: number;
+    autoSortEnabled: boolean;
+    searchFilter: string;
+  };
   equipment: Equipment;
   selectedSlot: number;
   health: number;
@@ -386,7 +392,7 @@ export interface Camera {
 export interface Recipe {
   result: { id: BlockType | number; count: number };
   ingredients: { id: BlockType | number; count: number }[];
-  requiresStation?: BlockType; 
+  requiresStation?: BlockType;
   category?: 'Tools' | 'Building' | 'Armor' | 'Furniture' | 'Misc' | 'Alchemy';
 }
 
@@ -397,131 +403,131 @@ export interface AppSettings {
   particlesEnabled: boolean;
 }
 
-export type LightMap = number[][]; 
+export type LightMap = number[][];
 
 export interface Particle {
-    x: number;
-    y: number;
-    vx: number;
-    vy: number;
-    life: number;
-    color: string;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  life: number;
+  color: string;
 }
 
 export interface Cloud {
-    x: number;
-    y: number;
-    width: number;
-    speed: number;
-    opacity: number;
-    puffs: {x: number, y: number, r: number}[];
+  x: number;
+  y: number;
+  width: number;
+  speed: number;
+  opacity: number;
+  puffs: { x: number, y: number, r: number }[];
 }
 
 export interface Star {
-    x: number; // 0-1 relative screen position
-    y: number; // 0-1 relative screen position
-    size: number;
-    twinkleOffset: number;
+  x: number; // 0-1 relative screen position
+  y: number; // 0-1 relative screen position
+  size: number;
+  twinkleOffset: number;
 }
 
 export interface FloatingText {
-    x: number;
-    y: number;
-    text: string;
-    life: number;
-    color: string;
+  x: number;
+  y: number;
+  text: string;
+  life: number;
+  color: string;
 }
 
 export interface Boss {
-    x: number;
-    y: number;
-    vx: number;
-    vy: number;
-    type: 'cave_guardian' | 'forest_king' | 'world_eater';
-    life: number;
-    maxLife: number;
-    attackCooldown: number;
-    attackPattern: number;
-    phase: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  type: 'cave_guardian' | 'forest_king' | 'world_eater';
+  life: number;
+  maxLife: number;
+  attackCooldown: number;
+  attackPattern: number;
+  phase: number;
 }
 
 export interface Spell {
-    id: string;
-    name: string;
-    manaCost: number;
-    cooldown: number;
-    damage?: number;
-    healAmount?: number;
-    range?: number;
+  id: string;
+  name: string;
+  manaCost: number;
+  cooldown: number;
+  damage?: number;
+  healAmount?: number;
+  range?: number;
 }
 
 export interface NPC {
-    x: number;
-    y: number;
-    vx: number;
-    vy: number;
-    type: 'merchant' | 'blacksmith' | 'alchemist';
-    dialogue: string[];
-    trades: Trade[];
-    id: string; // Unique ID for this NPC
-    facingRight: boolean;
-    idleTimer: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  type: 'merchant' | 'blacksmith' | 'alchemist';
+  dialogue: string[];
+  trades: Trade[];
+  id: string; // Unique ID for this NPC
+  facingRight: boolean;
+  idleTimer: number;
 }
 
 export interface Trade {
-    give: { id: BlockType | number; count: number };
-    receive: { id: BlockType | number; count: number };
+  give: { id: BlockType | number; count: number };
+  receive: { id: BlockType | number; count: number };
 }
 
 export interface DungeonRoom {
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-    type: 'normal' | 'treasure' | 'boss';
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  type: 'normal' | 'treasure' | 'boss';
 }
 
 export interface Dungeon {
-    id: string;
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-    roomCount: number;
-    cleared: boolean;
-    bossRoom: { x: number; y: number; width: number; height: number };
-    rooms: DungeonRoom[];
+  id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  roomCount: number;
+  cleared: boolean;
+  bossRoom: { x: number; y: number; width: number; height: number };
+  rooms: DungeonRoom[];
 }
 
 export interface Enchantment {
-    id: string;
-    name: string;
-    level: number; // I-V
-    applicableTo: 'tool' | 'weapon' | 'armor' | 'all';
+  id: string;
+  name: string;
+  level: number; // I-V
+  applicableTo: 'tool' | 'weapon' | 'armor' | 'all';
 }
 
 export interface EnchantingState {
-    item: Item | null;
-    selectedEnchantment: string | null;
-    x: number; // World tile X
-    y: number; // World tile Y
+  item: Item | null;
+  selectedEnchantment: string | null;
+  x: number; // World tile X
+  y: number; // World tile Y
 }
 
 export interface SmeltingRecipe {
-    input: BlockType | number;
-    output: BlockType | number;
-    outputCount: number;
-    fuelCost: number; // Coal units needed
-    smeltTime: number; // Time in game ticks
+  input: BlockType | number;
+  output: BlockType | number;
+  outputCount: number;
+  fuelCost: number; // Coal units needed
+  smeltTime: number; // Time in game ticks
 }
 
 export interface FurnaceState {
-    input: Item | null;
-    fuel: Item | null;
-    output: Item | null;
-    progress: number; // 0-1
-    fuelRemaining: number; // Remaining fuel units
-    isActive: boolean;
-    x: number; // World tile X
-    y: number; // World tile Y
+  input: Item | null;
+  fuel: Item | null;
+  output: Item | null;
+  progress: number; // 0-1
+  fuelRemaining: number; // Remaining fuel units
+  isActive: boolean;
+  x: number; // World tile X
+  y: number; // World tile Y
 }
