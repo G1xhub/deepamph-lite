@@ -12,10 +12,10 @@ import { CHUNK, CHUNKS_X, CHUNKS_Y, coversWall } from './constants';
 
 const VERT = /* glsl */`
 attribute vec2 aLight;   // sky, block (0..1)
-attribute vec2 aOpts;    // x: alpha, y: water flag
+attribute vec3 aOpts;    // x: alpha, y: water flag, z: fog (unexplored)
 varying vec2 vUv;
 varying vec2 vLight;
-varying vec2 vOpts;
+varying vec3 vOpts;
 varying vec2 vWorld;
 void main() {
   vUv = uv;
@@ -32,9 +32,15 @@ uniform float dayF;    // 0..1 global sky brightness
 uniform float time;
 varying vec2 vUv;
 varying vec2 vLight;
-varying vec2 vOpts;
+varying vec3 vOpts;
 varying vec2 vWorld;
 void main() {
+  if (vOpts.z > 0.5) {
+    // fog of war: unexplored tile — pitch black, independent of sky/texture
+    // (also bypasses the alpha discard so merged fog quads have no holes)
+    gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
   vec4 tex = texture2D(map, vUv);
   if (tex.a < 0.03) discard;
 
@@ -43,7 +49,8 @@ void main() {
   float l = max(sky, blk);
   // warm tint where block light dominates (torches, lava)
   vec3 lightCol = vec3(l) + vec3(0.24, 0.10, -0.08) * blk * (1.0 - min(sky, 1.0));
-  lightCol = max(lightCol, vec3(0.06));
+  // explored areas keep a readable floor even at night (previously 0.06)
+  lightCol = max(lightCol, vec3(0.15));
   lightCol = min(lightCol, vec3(1.25));
 
   float alpha = vOpts.x;
@@ -178,19 +185,19 @@ export class ChunkManager {
     };
 
     const pushQuad = (
-      x: number, y: number, z: number,
+      x: number, y: number, w: number, z: number,
       uv: [number, number, number, number],   // [u0, v0bottom, u1, v1top]
       c00: [number, number], c10: [number, number], c11: [number, number], c01: [number, number],
-      alpha: number, water: number
+      alpha: number, water: number, fog = 0
     ): void => {
       // world y grows down; three.js y is the negation → three-y -y is the
       // tile's UPPER edge, -(y+1) the LOWER edge
       const yTop = -y, yBot = -(y + 1);
-      pos.push(x, yTop, z, x + 1, yTop, z, x + 1, yBot, z, x, yBot, z);
+      pos.push(x, yTop, z, x + w, yTop, z, x + w, yBot, z, x, yBot, z);
       // TL (u0, vTop), TR (u1, vTop), BR (u1, vBottom), BL (u0, vBottom)
       uvs.push(uv[0], uv[3], uv[2], uv[3], uv[2], uv[1], uv[0], uv[1]);
       lightAttr.push(c00[0], c00[1], c10[0], c10[1], c11[0], c11[1], c01[0], c01[1]);
-      opts.push(alpha, water, alpha, water, alpha, water, alpha, water);
+      opts.push(alpha, water, fog, alpha, water, fog, alpha, water, fog, alpha, water, fog);
       // CCW winding for FrontSide: TL→BL→BR, TL→BR→TR
       idx.push(vcount, vcount + 3, vcount + 2, vcount, vcount + 2, vcount + 1);
       vcount += 4;
@@ -200,10 +207,27 @@ export class ChunkManager {
     const tmpB: [number, number] = [0, 0];
     const tmpC: [number, number] = [0, 0];
     const tmpD: [number, number] = [0, 0];
+    const zero: [number, number] = [0, 0];
+    const fogUv: [number, number, number, number] = [0, 0, 1, 1]; // unused (FRAG returns before sampling)
 
     for (let y = y0; y < y0 + CHUNK; y++) {
       const row = y * W;
-      for (let x = x0; x < x0 + CHUNK; x++) {
+      let fogRun = -1;   // x start of the current unexplored run, -1 = none
+      for (let x = x0; x <= x0 + CHUNK; x++) {
+        const inChunk = x < x0 + CHUNK;
+        const unexplored = inChunk && this.world.explored[row + x] === 0;
+        if (unexplored) {
+          if (fogRun < 0) fogRun = x;
+          continue;
+        }
+        if (fogRun >= 0) {
+          // merged black quad over the whole unexplored run (one per run,
+          // not per tile — keeps unexplored chunks cheap to mesh)
+          pushQuad(fogRun, y, x - fogRun, 0, fogUv, zero, zero, zero, zero, 1, 0, 1);
+          fogRun = -1;
+        }
+        if (!inChunk) continue;
+
         const i = row + x;
         const fg = this.world.tiles[i];
         const wall = this.world.walls[i];
@@ -215,13 +239,13 @@ export class ChunkManager {
           const alpha = fg === B.GLASS ? 0.62 : fg === B.ICE ? 0.85 : fg === B.WATER ? 0.85 : 1;
           const water = fg === B.WATER ? 1 : 0;
           const z = fg === B.WATER ? 1.15 : 1;
-          pushQuad(x, y, z, uv, tmpA, tmpB, tmpC, tmpD, alpha, water);
+          pushQuad(x, y, 1, z, uv, tmpA, tmpB, tmpC, tmpD, alpha, water);
         }
 
         if (wall !== B.AIR && !coversWall(fg)) {
           const uv = this.atlas.uvFor(wall, (x * 5 + y * 11) & 3);
           corner(x, y, tmpA); corner(x + 1, y, tmpB); corner(x + 1, y + 1, tmpC); corner(x, y + 1, tmpD);
-          pushQuad(x, y, 0, uv, tmpA, tmpB, tmpC, tmpD, 0.75, 0);
+          pushQuad(x, y, 1, 0, uv, tmpA, tmpB, tmpC, tmpD, 0.75, 0);
         }
       }
     }
@@ -244,7 +268,7 @@ export class ChunkManager {
     geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
     geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
     geo.setAttribute('aLight', new THREE.Float32BufferAttribute(lightAttr, 2));
-    geo.setAttribute('aOpts', new THREE.Float32BufferAttribute(opts, 2));
+    geo.setAttribute('aOpts', new THREE.Float32BufferAttribute(opts, 3));
     geo.setIndex(idx);
     geo.computeBoundingSphere();
   }

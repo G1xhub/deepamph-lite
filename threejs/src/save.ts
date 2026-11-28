@@ -1,29 +1,11 @@
-// Save/load with run-length encoding for the two tile layers (the original
-// JSON.stringify'd 2.56M-cell nested arrays; RLE typically compresses a
-// terrain world by >99%). v2 adds npcs, crops, quest/achievement progress.
+// Save/load for the browser (localStorage). The RLE codec itself lives in
+// sim/rle.ts so the multiplayer server can reuse it without DOM imports.
+// v2 adds npcs, crops, quest/achievement progress.
 
 import { PlayerState, FurnaceState, Npc, Crop, GameStats } from './types';
 import { World } from './world';
 import { SAVE_KEY } from './constants';
-
-function rleEncode(arr: Uint16Array): number[] {
-  const out: number[] = [];
-  let run = 1;
-  for (let i = 1; i <= arr.length; i++) {
-    if (i < arr.length && arr[i] === arr[i - 1] && run < 65535) run++;
-    else { out.push(run, arr[i - 1]); run = 1; }
-  }
-  return out;
-}
-
-function rleDecode(data: number[], target: Uint16Array): void {
-  let p = 0;
-  for (let i = 0; i < data.length; i += 2) {
-    const run = data[i], v = data[i + 1];
-    target.fill(v, p, p + run);
-    p += run;
-  }
-}
+import { rleEncode, rleDecode } from './sim/rle';
 
 export interface QuestSave {
   progress: Record<string, number>;
@@ -44,6 +26,8 @@ export interface SaveData {
   quests?: QuestSave;
   achievements?: string[];
   stats?: GameStats;
+  /** fog of war mask (RLE); old saves lack it → surface band fallback */
+  explored?: number[];
 }
 
 export interface SaveExtras {
@@ -64,6 +48,7 @@ export function saveGame(
       time: world.time,
       tiles: rleEncode(world.tiles),
       walls: rleEncode(world.walls),
+      explored: rleEncode(world.explored),
       player,
       furnaces: Object.fromEntries(furnaces),
       npcs: extras.npcs,
@@ -103,6 +88,9 @@ export function worldFromSave(data: SaveData): World {
   rleDecode(data.tiles, w.tiles);
   rleDecode(data.walls, w.walls);
   w.computeAllColumns();
+  if (data.explored) rleDecode(data.explored, w.explored);
+  // old saves without the mask start fully fogged; the sky-light reveal in
+  // game.ts (after the initial lighting pass) restores the surface crust
   return w;
 }
 

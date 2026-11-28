@@ -18,6 +18,18 @@ export function mulberry32(seed: number): () => number {
 
 const yieldFrame = () => new Promise<void>(r => setTimeout(r, 0));
 
+/** Biome bands by x-ratio — single source of truth (worldgen, biome
+ *  discovery, mob spawning, boss summoning). */
+export function biomeAtRatio(r: number): string {
+  if (r < 0.08) return 'Desert';
+  if (r < 0.15) return 'Snow';
+  if (r < 0.30) return 'Jungle';
+  if (r < 0.40) return 'Ocean';
+  if (r < 0.90) return 'Forest';
+  if (r < 0.95) return 'Nether';
+  return 'Forest';
+}
+
 export interface GenResult {
   world: World;
   spawnX: number;
@@ -69,11 +81,12 @@ export async function generateWorld(
     const h = heights[x];
     const wl = waterLevels[x];
     const ratio = x / WORLD_W;
-    const isDesert = ratio < 0.08;
-    const isSnow = ratio >= 0.08 && ratio < 0.15;
-    const isJungle = ratio >= 0.15 && ratio < 0.30;
-    const isOcean = ratio >= 0.30 && ratio < 0.40;
-    const isNether = ratio >= 0.90 && ratio < 0.95;
+    const biome = biomeAtRatio(ratio);
+    const isDesert = biome === 'Desert';
+    const isSnow = biome === 'Snow';
+    const isJungle = biome === 'Jungle';
+    const isOcean = biome === 'Ocean';
+    const isNether = biome === 'Nether';
 
     for (let y = h; y < WORLD_H; y++) {
       const i = y * WORLD_W + x;

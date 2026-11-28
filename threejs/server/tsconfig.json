@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022"],
+    "types": ["node"],
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "isolatedModules": true,
+    "moduleDetection": "force",
+    "noFallthroughCasesInSwitch": true
+  },
+  "include": [
+    "index.ts",
+    "../src/sim/**/*.ts",
+    "../src/net/protocol.ts",
+    "../src/types.ts",
+    "../src/constants.ts",
+    "../src/world.ts",
+    "../src/worldgen.ts",
+    "../src/lighting.ts",
+    "../src/interaction.ts"
+  ]
+}

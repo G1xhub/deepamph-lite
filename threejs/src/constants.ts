@@ -16,7 +16,9 @@ export const TERMINAL_VEL = 10 / 16;
 export const PLAYER_SPEED = 3 / 16;
 export const JUMP_FORCE = -7.5 / 16;
 export const PLAYER_W = 24 / 16;
-export const PLAYER_H = 48 / 16;
+// slightly under 3 tiles (≈3% smaller) so a 3-tile tunnel fits with slack —
+// digging a passage costs 3 blocks instead of 4
+export const PLAYER_H = 46.4 / 16;
 export const WATER_GRAVITY = 0.1 / 16;
 export const WATER_MAX_FALL = 2 / 16;
 export const SWIM_UP_V = -2 / 16;
@@ -38,15 +40,18 @@ export const HOTBAR_SIZE = 9;
 
 // ---------- Day / night ----------
 export const DAY_LENGTH = 1440;
-export const TIME_PER_TICK = 0.25;        // full day = 96 s at 60 ticks/s
+export const TIME_PER_TICK = 0.0625;      // full day = 384 s (6.4 min) at 60 ticks/s
 export const DAY_START = 400;
 
 // ---------- Lighting ----------
 export const LIGHT_DECAY_AIR = 0.05;
 export const LIGHT_DECAY_WATER = 0.08;
 export const LIGHT_DECAY_SOLID = 0.2;
-export const MIN_LIGHT = 0.06;           // shader floor so caves stay readable
+export const MIN_LIGHT = 0.15;           // shader floor so explored areas stay readable at night
 export const LIGHT_WINDOW = 26;          // incremental relight radius in tiles
+
+// ---------- Fog of war ----------
+export const REVEAL_RADIUS = 12;         // tiles revealed around each player
 
 // ---------- XP ----------
 export const XP_VALUES: Record<number, number> = {
@@ -58,7 +63,6 @@ export const XP_VALUES: Record<number, number> = {
   [B.IRON_INGOT]: 15, [B.GOLD_INGOT]: 25, [B.PLATINUM_INGOT]: 30, [B.DIAMOND]: 50,
   [B.LAPIS_LAZULI]: 20, [B.HELLSTONE]: 12, [B.SOUL_SAND]: 6, [B.SNOW_BLOCK]: 2,
 };
-export const XP_KILL_MOB = 20;
 export const XP_PLACE = 2;
 
 // ---------- Skills ----------
@@ -66,7 +70,7 @@ export const SKILL_INFO: Record<string, { name: string; maxLevel: number; baseCo
   miningSpeed: { name: 'Mining Speed', maxLevel: 10, baseCost: 1, desc: '-50 ms mining delay per level' },
   miningLuck: { name: 'Mining Luck', maxLevel: 5, baseCost: 2, desc: '+10% double-drop chance per level', requires: 'miningSpeed' },
   strength: { name: 'Strength', maxLevel: 10, baseCost: 1, desc: '+2 melee damage per level' },
-  defense: { name: 'Defense', maxLevel: 10, baseCost: 2, desc: '-5% damage taken per level', requires: 'strength' },
+  defense: { name: 'Defense', maxLevel: 10, baseCost: 2, desc: '-2% damage taken per level', requires: 'strength' },
   agility: { name: 'Agility', maxLevel: 5, baseCost: 1, desc: '+10% movement speed per level' },
 };
 
@@ -75,7 +79,7 @@ export const SKILL_INFO: Record<string, { name: string; maxLevel: number; baseCo
 const NON_SOLID = new Set<number>([
   B.AIR, B.TORCH, B.WATER, B.VINE, B.MUSHROOM, B.GLOW_TULIP, B.CANDLE,
   B.WORKBENCH, B.TABLE, B.CHAIR, B.CHEST, B.STALACTITE, B.STALAGMITE,
-  B.DOOR_OPEN, B.SAPLING, B.ALCHEMY_TABLE, B.ANVIL, B.FURNACE,
+  B.DOOR_OPEN, B.SAPLING, B.ALCHEMY_TABLE, B.ANVIL, B.FURNACE, B.BED,
   B.OAK_LOG, B.PINE_LOG, B.BEECH_LOG, B.JUNGLE_LOG,
   B.CORAL, B.DUNGEON_CHEST, B.DUNGEON_SPAWNER, B.CACTUS, B.BAMBOO,
 ]);
@@ -107,6 +111,7 @@ export const BLOCK_COLORS: Record<number, string> = {
   [B.STALACTITE]: '#616161', [B.STALAGMITE]: '#616161', [B.CRYSTAL]: '#e040fb', [B.FOSSIL]: '#d7ccc8',
   [B.WORKBENCH]: '#5d4037', [B.TABLE]: '#6d4c41', [B.CHAIR]: '#8d6e63', [B.CHEST]: '#795548',
   [B.CANDLE]: '#ffc107', [B.DOOR_CLOSED]: '#3e2723', [B.DOOR_OPEN]: '#3e2723',
+  [B.BED]: '#8d2f2f',
   [B.ANVIL]: '#424242', [B.FURNACE]: '#616161', [B.ALCHEMY_TABLE]: '#512da8',
   [B.CACTUS]: '#2e7d32', [B.CORAL]: '#ff6d88', [B.HELLSTONE]: '#8a2c2c', [B.SOUL_SAND]: '#584838',
   [B.LAVA]: '#ff5722', [B.BAMBOO]: '#9ccc65',
@@ -168,6 +173,7 @@ export const ITEM_DEFS: Record<number, ItemDef> = {
   [B.CHEST]: { name: 'Chest', type: 'furniture', placeable: B.CHEST },
   [B.CANDLE]: { name: 'Candelabra', type: 'furniture', placeable: B.CANDLE, emission: 13 },
   [B.DOOR_CLOSED]: { name: 'Door', type: 'furniture', placeable: B.DOOR_CLOSED },
+  [B.BED]: { name: 'Bed', type: 'furniture', placeable: B.BED },
   [B.ANVIL]: { name: 'Anvil', type: 'furniture', placeable: B.ANVIL },
   [B.FURNACE]: { name: 'Furnace', type: 'furniture', placeable: B.FURNACE },
   [B.ALCHEMY_TABLE]: { name: 'Alchemy Table', type: 'furniture', placeable: B.ALCHEMY_TABLE },
@@ -265,6 +271,7 @@ export const RECIPES: Recipe[] = [
   { result: { id: B.CHEST, count: 1 }, ingredients: [{ id: B.PLANKS, count: 8 }, { id: B.IRON_ORE, count: 1 }], category: 'Furniture' },
   { result: { id: B.CANDLE, count: 1 }, ingredients: [{ id: B.GOLD_ORE, count: 1 }, { id: B.TORCH, count: 1 }], category: 'Furniture' },
   { result: { id: B.DOOR_CLOSED, count: 1 }, ingredients: [{ id: B.PLANKS, count: 6 }], category: 'Furniture' },
+  { result: { id: B.BED, count: 1 }, ingredients: [{ id: B.PLANKS, count: 10 }, { id: B.LEATHER, count: 5 }], category: 'Furniture' },
   { result: { id: B.ANVIL, count: 1 }, ingredients: [{ id: B.IRON_INGOT, count: 5 }], category: 'Furniture' },
   { result: { id: B.FURNACE, count: 1 }, ingredients: [{ id: B.STONE, count: 8 }, { id: B.IRON_ORE, count: 1 }], category: 'Furniture' },
   { result: { id: B.ALCHEMY_TABLE, count: 1 }, ingredients: [{ id: B.PLANKS, count: 10 }, { id: B.GLOW_TULIP, count: 2 }], category: 'Furniture' },
@@ -316,19 +323,28 @@ export const SMELTING: { input: number; output: number; fuelCost: number; smeltT
 export const FUEL_VALUES: Record<number, number> = { [B.COAL_ORE]: 8, [B.CHARCOAL]: 8 };
 
 // ---------- Mobs ----------
-export const MOB_STATS: Record<MobType, { hp: number; damage: number; speed: number; w: number; h: number; xp: number }> = {
-  firefly: { hp: 1, damage: 0, speed: 0.5 / 16, w: 0.5, h: 0.5, xp: 1 },
-  rabbit: { hp: 10, damage: 0, speed: 0.8 / 16, w: 1.0, h: 0.9, xp: 5 },
-  bat: { hp: 20, damage: 3, speed: 1.5 / 16, w: 0.9, h: 0.8, xp: 10 },
+// `vis` optionally overrides the drawn sprite size (flying mobs render larger
+// than their hitbox so they stay visible); mobs without `vis` are drawn at
+// hitbox size. XP is granted per type on kill.
+export const MOB_STATS: Record<MobType, { hp: number; damage: number; speed: number; w: number; h: number; xp: number; vis?: { w: number; h: number } }> = {
+  firefly: { hp: 1, damage: 0, speed: 0.5 / 16, w: 0.5, h: 0.5, xp: 2, vis: { w: 1.0, h: 1.0 } },
+  rabbit: { hp: 10, damage: 0, speed: 0.8 / 16, w: 1.0, h: 0.9, xp: 8 },
+  bat: { hp: 20, damage: 3, speed: 1.5 / 16, w: 0.9, h: 0.8, xp: 12, vis: { w: 1.2, h: 1.0 } },
   snail: { hp: 30, damage: 2, speed: 0.2 / 16, w: 0.9, h: 0.6, xp: 10 },
-  crab: { hp: 60, damage: 8, speed: 0.8 / 16, w: 1.2, h: 0.8, xp: 20 },
-  beetle: { hp: 120, damage: 15, speed: 1.2 / 16, w: 1.2, h: 0.9, xp: 40 },
-  wolf: { hp: 80, damage: 12, speed: 1.5 / 16, w: 1.4, h: 1.0, xp: 30 },
-  spider: { hp: 40, damage: 6, speed: 2.0 / 16, w: 1.2, h: 0.8, xp: 15 },
-  skeleton: { hp: 100, damage: 10, speed: 1.0 / 16, w: 1.0, h: 2.0, xp: 30 },
-  zombie: { hp: 150, damage: 8, speed: 0.6 / 16, w: 1.2, h: 2.0, xp: 30 },
-  slime: { hp: 20, damage: 5, speed: 1.2 / 16, w: 1.0, h: 0.8, xp: 10 },
+  crab: { hp: 60, damage: 8, speed: 0.8 / 16, w: 1.2, h: 0.8, xp: 25 },
+  beetle: { hp: 120, damage: 15, speed: 1.2 / 16, w: 1.2, h: 0.9, xp: 50 },
+  wolf: { hp: 80, damage: 12, speed: 1.5 / 16, w: 1.4, h: 1.0, xp: 35 },
+  spider: { hp: 40, damage: 6, speed: 2.0 / 16, w: 1.2, h: 0.8, xp: 18 },
+  skeleton: { hp: 100, damage: 10, speed: 1.0 / 16, w: 1.0, h: 2.0, xp: 35 },
+  zombie: { hp: 150, damage: 8, speed: 0.6 / 16, w: 1.2, h: 2.0, xp: 40 },
+  slime: { hp: 20, damage: 5, speed: 1.2 / 16, w: 1.0, h: 0.8, xp: 12 },
+  wisp: { hp: 35, damage: 4, speed: 1.4 / 16, w: 0.9, h: 0.9, xp: 20, vis: { w: 1.1, h: 1.1 } },
+  gargoyle: { hp: 90, damage: 14, speed: 1.3 / 16, w: 1.3, h: 1.3, xp: 55, vis: { w: 1.5, h: 1.5 } },
+  frostwolf: { hp: 130, damage: 16, speed: 1.7 / 16, w: 1.4, h: 1.0, xp: 65 },
 };
+
+/** Mobs whose AI flies (no gravity, free steering). */
+export const FLYING_MOBS: ReadonlySet<string> = new Set(['bat', 'firefly', 'wisp', 'gargoyle']);
 
 export const LOOT_TABLES: Record<string, { itemId: number; chance: number; min: number; max: number }[]> = {
   rabbit: [{ itemId: B.LEATHER, chance: 0.1, min: 1, max: 1 }],
@@ -342,6 +358,9 @@ export const LOOT_TABLES: Record<string, { itemId: number; chance: number; min: 
   skeleton: [{ itemId: B.BONE, chance: 1.0, min: 2, max: 5 }, { itemId: B.IRON_ORE, chance: 0.2, min: 1, max: 2 }],
   zombie: [{ itemId: B.LEATHER, chance: 0.6, min: 1, max: 2 }, { itemId: B.IRON_ORE, chance: 0.3, min: 1, max: 2 }],
   slime: [{ itemId: B.SLIME, chance: 1.0, min: 1, max: 3 }],
+  wisp: [{ itemId: B.GLOW_TULIP, chance: 0.15, min: 1, max: 1 }, { itemId: B.TORCH, chance: 0.3, min: 1, max: 3 }],
+  gargoyle: [{ itemId: B.MAGMA_SHELL, chance: 0.6, min: 1, max: 2 }, { itemId: B.ADAMANTITE_ORE, chance: 0.15, min: 1, max: 2 }],
+  frostwolf: [{ itemId: B.LEATHER, chance: 0.7, min: 1, max: 3 }, { itemId: B.SNOW_BLOCK, chance: 0.5, min: 2, max: 4 }],
   // Chest block
   [B.CHEST]: [
     { itemId: B.GOLD_ORE, chance: 0.8, min: 2, max: 8 },
@@ -361,14 +380,19 @@ export const DESPAWN_DIST = 140;   // tiles
 // ================= Content: bosses, npcs, quests, farming, fishing, spells =================
 import type { QuestDef, AchievementDef } from './types';
 
-export const BOSS_STATS: Record<string, { hp: number; touchDmg: number; name: string; loot: { id: number; count: number }[] }> = {
+// `size` is the hitbox in tiles (default 3); `xp` is granted on kill.
+export const BOSS_STATS: Record<string, { hp: number; touchDmg: number; name: string; size?: number; xp: number; loot: { id: number; count: number }[] }> = {
   cave_guardian: {
-    hp: 500, touchDmg: 20, name: 'Cave Guardian',
+    hp: 500, touchDmg: 20, name: 'Cave Guardian', xp: 500,
     loot: [{ id: B.DIAMOND, count: 5 }, { id: B.PLATINUM_INGOT, count: 3 }],
   },
   forest_king: {
-    hp: 400, touchDmg: 15, name: 'Forest King',
+    hp: 400, touchDmg: 15, name: 'Forest King', xp: 500,
     loot: [{ id: B.DIAMOND, count: 3 }, { id: B.PLATINUM_INGOT, count: 5 }],
+  },
+  nether_titan: {
+    hp: 700, touchDmg: 25, name: 'Nether Titan', size: 4, xp: 650,
+    loot: [{ id: B.DIAMOND, count: 8 }, { id: B.PLATINUM_INGOT, count: 4 }],
   },
 };
 

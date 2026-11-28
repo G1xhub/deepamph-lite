@@ -29,6 +29,7 @@ export const enum B {
   CANDLE = 24,
   DOOR_CLOSED = 25,
   DOOR_OPEN = 26,
+  BED = 27,
 
   WATER = 30,
   VINE = 31,
@@ -164,9 +165,11 @@ export interface Equipment {
 
 export type MobType =
   | 'firefly' | 'rabbit' | 'wolf' | 'bat' | 'snail' | 'crab'
-  | 'beetle' | 'spider' | 'skeleton' | 'zombie' | 'slime';
+  | 'beetle' | 'spider' | 'skeleton' | 'zombie' | 'slime'
+  | 'wisp' | 'gargoyle' | 'frostwolf';
 
 export interface Mob {
+  id: number;                 // stable id for network targeting & prediction
   x: number; y: number;       // tile units, top-left of hitbox
   vx: number; vy: number;
   w: number; h: number;
@@ -175,7 +178,8 @@ export interface Mob {
   facing: boolean;            // true = right
   hurtTimer: number;
   attackCd: number;
-  fuse: number;               // reserved (creeper-like behavior)
+  fuse: number;                // reserved (creeper-like behavior)
+  elite?: number;              // depth hp multiplier (1 = normal); drives elite visuals
 }
 
 export interface PlayerState {
@@ -240,10 +244,11 @@ export interface WorldData {
 }
 
 // ---------------- content: bosses, npcs, quests, farming ----------------
-export type BossType = 'cave_guardian' | 'forest_king';
+export type BossType = 'cave_guardian' | 'forest_king' | 'nether_titan';
 
 export interface Boss {
-  x: number; y: number;       // tile units, top-left of 3x3 hitbox
+  id: number;                 // stable id for network targeting & prediction
+  x: number; y: number;       // tile units, top-left of the hitbox (size per BOSS_STATS)
   vx: number; vy: number;
   type: BossType;
   life: number;

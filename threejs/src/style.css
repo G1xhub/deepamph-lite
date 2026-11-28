@@ -1,5 +1,5 @@
 /* DeepAmph Three.js Edition — UI styles */
-@import url('https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Silkscreen&display=swap');
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
 
@@ -25,143 +25,307 @@ html, body {
 #ui-root { position: absolute; inset: 0; pointer-events: none; }
 #ui-root > * { pointer-events: auto; }
 
-/* ---------- Loading screen ---------- */
+/* ---------- Pixel UI kit ----------
+   Colours and metrics are measured from the main-menu draft; new UI should
+   be built from these so the look stays consistent. A frame is: dark border
+   -> wooden bevel -> inset shadow band -> panel. Everything is hard-edged
+   (square corners with one notch, solid fills, no blur). Text is Silkscreen
+   (pixel grid = 1/8 of the font size; sizes are multiples of 8 px) in cream
+   with a hard drop shadow. The whole interface - menu, HUD and windows -
+   is built from these pieces. */
+:root {
+  --px-ink: #170f1c;          /* outer border, deepest shadow */
+  --px-panel: #19111e;        /* panel interior */
+  --px-wood: #4e3335;         /* frame: sides and bottom */
+  --px-wood-top: #6c4a3d;     /* frame: top edge */
+  --px-wood-lit: #bd8357;     /* frame: lit corners of the top edge */
+  --px-wood-edge: #7a5044;    /* thin frame line of fields and notices */
+  --px-wood-inset: #482b30;   /* shadow band under the top edge */
+  --px-bar-wood: #c08a60;     /* bar frame (lighter wood) */
+  --px-cream: #eae0bb;        /* text */
+  --px-cream-hi: #fffde4;
+  --px-muted: #9a8b98;        /* captions */
+  --px-dim: #5f5361;          /* disabled */
+  --px-accent: #a6c97a;       /* moss green (title): selection, ON */
+  --px-danger: #ff8f7d;
+  --px-text-shadow: #3a2c33;
+  --px-hp: #e54f3b;
+  --px-hp-hi: #d9685e;
+  --px-hp-mid: #a73632;
+  --px-hp-dark: #692d33;
+  --px-night: #303050;        /* cave backdrop */
+  --px-field: #120b16;        /* inset fields, slots */
+  --px-line: #2c1d27;         /* inset outline of fields and rows */
+  --px-font: 'Silkscreen', 'Courier New', monospace;
+}
+
+.px-shadow { position: relative; }
+.px-shadow::before {          /* hard drop shadow, sits under the frame */
+  content: '';
+  position: absolute;
+  top: var(--px-shadow-y, 6px); left: var(--px-shadow-x, 6px);
+  right: calc(var(--px-shadow-x, 6px) * -1); bottom: calc(var(--px-shadow-y, 6px) * -1);
+  background: rgba(9, 5, 13, 0.6);
+}
+.px-frame {
+  --px-border: 8px;
+  position: relative;
+  display: flex; flex-direction: column;
+  background: var(--px-ink);
+  padding: var(--px-border);
+  /* pixel-art corner: the border's corner square is notched out */
+  clip-path: polygon(
+    0 var(--px-border), var(--px-border) var(--px-border), var(--px-border) 0,
+    calc(100% - var(--px-border)) 0, calc(100% - var(--px-border)) var(--px-border), 100% var(--px-border),
+    100% calc(100% - var(--px-border)), calc(100% - var(--px-border)) calc(100% - var(--px-border)),
+    calc(100% - var(--px-border)) 100%, var(--px-border) 100%, var(--px-border) calc(100% - var(--px-border)),
+    0 calc(100% - var(--px-border))
+  );
+}
+.px-wood {
+  --px-wood-t: 8px;
+  flex: 1;
+  display: flex; flex-direction: column;
+  padding: var(--px-wood-t);
+  background-origin: border-box;
+  background-repeat: no-repeat;
+  /* dark wood, lit at both corners of the top edge */
+  background-image:
+    linear-gradient(90deg, var(--px-wood-lit) 0 16px, var(--px-wood-top) 22px calc(100% - 18px), var(--px-wood-lit) calc(100% - 10px)),
+    linear-gradient(var(--px-wood), var(--px-wood));
+  background-size: 100% var(--px-wood-t), 100% 100%;
+  background-position: top, top;
+}
+.px-inner {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex; flex-direction: column;
+  padding: 23px 12px 10px 16px;      /* top = 7px inset band + 16px */
+  background: var(--px-panel);
+  box-shadow: inset 0 7px 0 var(--px-wood-inset);
+}
+
+/* Bar: the same frame in the lighter wood, thin dark border */
+.px-frame--bar { --px-border: 3px; padding: 3px 7px 7px 10px; }
+.px-wood--bar {
+  background-image: linear-gradient(180deg, #d6a985 0 1px, #c79269 1px calc(100% - 1px), #a9724f calc(100% - 1px));
+  background-size: 100% 100%;
+}
+.px-track {
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  padding: 8px 8px 0;                /* the fill sits below an 8px dark strip */
+  background: var(--px-panel);
+}
+.px-fill, .px-seg { height: 24px; }
+/* A fill is a solid gradient. Each bar hands down its four shades with
+   --c1..--c4; the fallbacks live in the gradient because defaults declared on
+   the fill itself would override the inherited ones. */
+.px-fill {
+  width: 0;
+  background: linear-gradient(180deg, var(--c1, var(--px-hp-hi)) 0 8%, var(--c2, var(--px-hp)) 8% 42%, var(--c3, var(--px-hp-mid)) 42% 75%, var(--c4, var(--px-hp-dark)) 75%);
+}
+.px-seg { background: linear-gradient(180deg, var(--px-hp-hi) 0 1px, var(--px-hp) 1px 8px, var(--px-hp-mid) 8px 14px, var(--px-hp-dark) 14px); }
+.px-segments { display: flex; gap: 6px; height: 24px; width: 100%; }
+.px-seg { flex: 0 0 24px; }
+.px-seg.is-empty { background: none; }
+.px-seg.is-partial { flex-basis: calc(var(--frac) * 24px); }
+
+/* Small pixel glyphs drawn with CSS (the pixel fonts carry no symbols) */
+.px-shard {                 /* wisdom shard: a stepped diamond */
+  display: inline-block; flex: none; width: 10px; height: 10px;
+  background: var(--px-accent);
+  clip-path: polygon(40% 0, 60% 0, 60% 20%, 80% 20%, 80% 40%, 100% 40%, 100% 60%, 80% 60%, 80% 80%, 60% 80%, 60% 100%, 40% 100%, 40% 80%, 20% 80%, 20% 60%, 0 60%, 0 40%, 20% 40%, 20% 20%, 40% 20%);
+}
+.px-spell {                 /* active spell: a stepped plus in mana blue */
+  display: inline-block; flex: none; width: 10px; height: 10px;
+  background: #7ec8ff;
+  clip-path: polygon(30% 0, 70% 0, 70% 30%, 100% 30%, 100% 70%, 70% 70%, 70% 100%, 30% 100%, 30% 70%, 0 70%, 0 30%, 30% 30%);
+}
+
+/* ---------- Loading screen ----------
+   The progress bar sits where the main menu's HP bar is, on the same 1280x720
+   grid (menu.ts mirrors the stage transform onto #loading). While the menu is
+   up it simply takes the HP bar's place. */
 #loading {
   position: absolute; inset: 0; z-index: 100;
-  display: flex; align-items: center; justify-content: center;
-  background: radial-gradient(ellipse at center, #16213e 0%, #0a0a12 70%);
+  background: rgba(16, 11, 26, 0.9);
   transition: opacity 0.5s;
 }
 #loading.hidden { opacity: 0; pointer-events: none; }
-.loading-box { text-align: center; width: min(520px, 90vw); }
-.loading-box h1 {
-  font-family: 'Press Start 2P', monospace;
-  font-size: 22px; letter-spacing: 2px;
-  margin-bottom: 28px; color: #7ec8ff;
-  text-shadow: 0 0 24px rgba(80, 180, 255, 0.5);
+#loading.over-menu { background: none; }
+.loading-stage {
+  position: absolute; left: 0; top: 0;
+  width: 1280px; height: 720px;
+  transform: translate(var(--stage-x, 0px), var(--stage-y, 0px)) scale(var(--stage-scale, 1));
+  transform-origin: 0 0;
 }
-.loading-box h1 .accent { color: #ffd700; }
-.loading-bar {
-  width: 100%; height: 18px;
-  background: #101020;
-  border: 2px solid #3a4a6a; border-radius: 9px;
-  overflow: hidden;
-}
-#loading-fill {
-  height: 100%; width: 0%;
-  background: linear-gradient(90deg, #2e7d32, #66bb6a, #7ec8ff);
-  transition: width 0.15s;
-}
+.loading-stage > .px-shadow { position: absolute; left: 477px; top: 37px; width: 317px; height: 59px; }
+.loading-stage .px-frame { height: 100%; }
+#loading-fill { transition: width 0.15s; }   /* colours: see #xp-bar, #loading-fill */
 #loading-text {
-  margin-top: 14px;
-  font-family: 'Press Start 2P', monospace;
-  font-size: 10px; color: #8fa3c8;
+  position: absolute; left: 457px; top: 108px; width: 357px;
+  font: 16px/18px var(--px-font);
+  color: var(--px-cream);
+  text-shadow: 2px 2px 0 var(--px-text-shadow);
+  text-align: center;
+  white-space: nowrap;
 }
 
 /* ---------- HUD ---------- */
 .hud-topleft {
-  position: absolute; top: 12px; left: 12px;
+  position: absolute; top: 14px; left: 14px;
   display: flex; flex-direction: column; gap: 6px;
   pointer-events: none;
 }
+
+/* Bars reuse the main menu's bar component (dark border -> light wood ->
+   track) in HUD size. The fill is solid; its segment gaps come from ::after. */
 .bar {
-  width: 220px; height: 20px;
-  background: rgba(8, 10, 20, 0.75);
-  border: 2px solid #2a3a55; border-radius: 4px;
-  position: relative; overflow: hidden;
+  --px-border: 2px;
+  --px-shadow-x: 4px; --px-shadow-y: 4px;
+  width: 250px;
 }
-.bar .fill { position: absolute; inset: 0; width: 50%; transition: width 0.15s; }
-.bar .label {
+.bar .px-frame--bar { padding: 2px; }
+.bar .px-wood--bar { --px-wood-t: 4px; }
+.bar .px-track { padding: 5px 5px 0; }
+.bar .fill { position: relative; height: 12px; transition: width 0.15s; }
+.bar .fill::after {
+  content: '';
   position: absolute; inset: 0;
-  display: flex; align-items: center; justify-content: center;
-  font-size: 11px; font-weight: 700;
-  text-shadow: 0 1px 2px #000;
+  background: repeating-linear-gradient(90deg, transparent 0 24px, var(--px-panel) 24px 30px);
 }
-#hp-bar .fill { background: linear-gradient(180deg, #ff5252, #b71c1c); }
-#xp-bar .fill { background: linear-gradient(180deg, #69f0ae, #2e7d32); }
-#xp-bar { width: 220px; height: 14px; }
-#xp-bar .label { font-size: 10px; }
+.bar .label {
+  position: absolute; inset: 0; z-index: 1;
+  display: flex; align-items: center; justify-content: center;
+  font: 16px/1 var(--px-font);
+  color: var(--px-cream-hi);
+  /* hard 2px outline so the value stays readable over any fill */
+  text-shadow:
+    2px 0 0 var(--px-ink), -2px 0 0 var(--px-ink), 0 2px 0 var(--px-ink), 0 -2px 0 var(--px-ink),
+    2px 2px 0 var(--px-ink), -2px -2px 0 var(--px-ink), 2px -2px 0 var(--px-ink), -2px 2px 0 var(--px-ink);
+  white-space: nowrap;
+}
+#xp-bar, #p2-xp-bar, #loading-fill { --c1: #d8f0b0; --c2: var(--px-accent); --c3: #7fa85a; --c4: #4f7a44; }
+#mana-bar { --c1: #b8e2ff; --c2: #7ec8ff; --c3: #3f86d0; --c4: #2a5486; }
+#boss-bar { --c1: #ffa6b4; --c2: #e0485a; --c3: #9a2a48; --c4: #5c1830; }
 
 .hud-topright {
-  position: absolute; top: 12px; right: 12px;
-  display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
+  position: absolute; top: 14px; right: 18px;
+  display: flex; flex-direction: column; align-items: flex-end; gap: 12px;
   pointer-events: none;
 }
 .hud-stats {
-  display: flex; gap: 12px;
-  background: rgba(8, 10, 20, 0.75);
-  border: 2px solid #2a3a55; border-radius: 6px;
+  width: 212px;
   padding: 6px 10px;
-  font-family: 'Press Start 2P', monospace;
-  font-size: 9px; color: #cdd9ee;
+  background: rgba(23, 15, 28, 0.94);
+  box-shadow: inset 0 0 0 2px var(--px-ink), inset 0 0 0 4px var(--px-wood-edge);
+  font: 16px/20px var(--px-font);
+  color: var(--px-muted);
 }
-.hud-stats .stat b { color: #ffd700; }
+.stat-row { display: flex; gap: 14px; white-space: nowrap; overflow: hidden; }
+.stat { display: inline-flex; align-items: center; gap: 6px; }
+.hud-stats b { font-weight: 400; color: var(--px-cream-hi); }
 #minimap-wrap {
-  border: 2px solid #2a3a55; border-radius: 6px;
-  overflow: hidden;
-  background: #000;
-  line-height: 0;
+  --px-border: 2px;
+  --px-shadow-x: 4px; --px-shadow-y: 4px;
 }
-#minimap { width: 200px; height: 132px; display: block; }
+#minimap-wrap .px-frame--bar { padding: 2px; }
+#minimap-wrap .px-wood--bar { --px-wood-t: 4px; }
+#minimap { display: block; width: 200px; height: 132px; image-rendering: pixelated; }
 
 /* ---------- Hotbar ---------- */
 #hotbar {
   position: absolute; bottom: 12px; left: 50%;
   transform: translateX(-50%);
   display: flex; gap: 4px;
-  background: rgba(8, 10, 20, 0.8);
-  padding: 6px; border-radius: 8px;
-  border: 2px solid #2a3a55;
+  padding: 4px;
+  background: var(--px-wood);
+  box-shadow:                      /* wooden rack: bevel inside, hard outline and shadow outside */
+    inset 2px 0 0 #6a4a44, inset -2px 0 0 #3a2528, inset 0 2px 0 var(--px-wood-top), inset 0 -2px 0 #3a2528,
+    0 0 0 2px var(--px-ink), 4px 4px 0 rgba(9, 5, 13, 0.6);
 }
 .slot {
   width: 46px; height: 46px;
-  background: rgba(20, 26, 42, 0.9);
-  border: 2px solid #3a4a6a; border-radius: 5px;
   position: relative;
   display: flex; align-items: center; justify-content: center;
+  background: var(--px-field);
+  box-shadow: inset 0 0 0 2px var(--px-line);
   cursor: pointer;
 }
-.slot.selected { border-color: #ffd700; box-shadow: 0 0 10px rgba(255, 215, 0, 0.45); }
+.slot.selected {
+  background: #1e1424;
+  box-shadow: inset 0 0 0 2px var(--px-cream-hi);
+  transform: translateY(-3px);
+}
 .slot .icon {
   width: 34px; height: 34px;
-  background-size: contain; background-repeat: no-repeat; background-position: center;
+  background: contain no-repeat center;
   image-rendering: pixelated;
+  pointer-events: none;
 }
 .slot .count {
   position: absolute; right: 3px; bottom: 1px;
-  font-size: 11px; font-weight: 800;
-  text-shadow: 1px 1px 0 #000, -1px 1px 0 #000;
-  color: #fff;
+  font: 16px/1 var(--px-font);
+  color: var(--px-cream-hi);
+  text-shadow: 2px 2px 0 var(--px-ink);
+  pointer-events: none;
 }
 .slot .keybind {
   position: absolute; left: 3px; top: 1px;
-  font-size: 9px; color: #7788aa;
+  font: 12px/1 var(--px-font);
+  color: var(--px-dim);
+  pointer-events: none;
 }
 
 /* ---------- Panels / windows ---------- */
+/* A window is the main menu's frame (dark border -> wood -> inset band ->
+   panel) with the title in moss green. */
 .window {
+  --px-border: 6px;
+  --px-shadow-x: 8px; --px-shadow-y: 8px;
   position: absolute; top: 50%; left: 50%;
   transform: translate(-50%, -50%);
-  background: rgba(12, 16, 28, 0.96);
-  border: 2px solid #3a4a6a; border-radius: 10px;
-  min-width: 320px; max-width: min(860px, 94vw);
-  max-height: 86vh;
-  overflow-y: auto;
-  padding: 16px 18px;
-  box-shadow: 0 12px 48px rgba(0, 0, 0, 0.6);
+  min-width: 360px; max-width: min(880px, 94vw);
   z-index: 20;
 }
+.window .px-wood { --px-wood-t: 6px; }
+.window .px-inner {
+  padding: 14px 16px 16px;
+  max-height: calc(86vh - 24px);
+  overflow-y: auto;
+  box-shadow: inset 0 5px 0 var(--px-wood-inset);
+}
+.window .px-inner > * { flex-shrink: 0; }
+.window .px-inner::-webkit-scrollbar { width: 12px; }
+.window .px-inner::-webkit-scrollbar-track { background: #0c0810; }
+.window .px-inner::-webkit-scrollbar-thumb { background: var(--px-wood); box-shadow: inset 0 0 0 2px var(--px-wood-edge); }
 .window h2 {
-  font-family: 'Press Start 2P', monospace;
-  font-size: 13px; color: #7ec8ff;
-  margin-bottom: 14px;
-  display: flex; justify-content: space-between; align-items: center;
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  margin-bottom: 12px;
+  font: 24px/1.2 var(--px-font);
+  color: var(--px-accent);
+  text-shadow: 3px 3px 0 var(--px-text-shadow);
 }
 .window h2 .close-btn {
-  cursor: pointer; color: #ff6d6d; font-size: 14px;
-  padding: 2px 6px;
+  cursor: pointer;
+  padding: 4px 7px;
+  font: 16px/1 var(--px-font);
+  color: var(--px-muted);
+  text-shadow: none;
+  background: var(--px-field);
+  box-shadow: inset 0 0 0 2px var(--px-line);
 }
-.window h2 .close-btn:hover { color: #ffab00; }
+.window h2 .close-btn:hover { color: var(--px-danger); }
+.window h3 {
+  margin: 14px 0 8px;
+  font: 16px/1.2 var(--px-font);
+  color: var(--px-muted);
+}
+.hint-line { font: 12px/1.4 var(--px-font); color: var(--px-muted); }
+.note { padding: 8px 0; font: 12px/1.4 var(--px-font); color: var(--px-muted); }   /* empty lists */
 
 .inv-grid {
   display: grid;
@@ -169,132 +333,577 @@ html, body {
   gap: 4px;
   margin-bottom: 10px;
 }
-.equip-row { display: flex; gap: 10px; margin-bottom: 14px; align-items: center; }
+.equip-row { display: flex; gap: 10px; margin-bottom: 14px; }
 .equip-row .slot { cursor: default; }
-.equip-row .eq-label { font-size: 10px; color: #8fa3c8; text-align: center; margin-top: 2px; }
+.equip-row .eq-label { font: 12px/1 var(--px-font); color: var(--px-muted); text-align: center; margin-top: 4px; }
 
-.tabs { display: flex; gap: 6px; margin-bottom: 12px; flex-wrap: wrap; }
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; max-width: 640px; }
 .tab {
-  padding: 6px 12px; border-radius: 5px;
-  background: rgba(30, 38, 60, 0.9);
-  border: 1px solid #3a4a6a;
-  font-size: 12px; cursor: pointer; color: #cdd9ee;
+  padding: 6px 10px;
+  font: 16px/1 var(--px-font);
+  color: var(--px-muted);
+  background: var(--px-field);
+  box-shadow: inset 0 0 0 2px var(--px-line);
+  cursor: pointer;
 }
-.tab.active { background: #2e5a8f; border-color: #7ec8ff; color: #fff; }
+.tab:hover { color: var(--px-cream); }
+.tab.active {
+  color: var(--px-ink);
+  background: var(--px-bar-wood);
+  box-shadow: inset 0 2px 0 #d6a985, inset 0 -2px 0 #a9724f, 0 0 0 2px var(--px-ink);
+}
 
 .recipe-list { display: flex; flex-direction: column; gap: 6px; }
 .recipe {
   display: flex; align-items: center; gap: 10px;
-  background: rgba(22, 28, 46, 0.8);
-  border: 1px solid #2c3a56; border-radius: 6px;
-  padding: 6px 10px;
+  padding: 6px 8px;
+  background: var(--px-field);
+  box-shadow: inset 0 0 0 2px var(--px-line);
 }
-.recipe .icon { width: 30px; height: 30px; background-size: contain; background-repeat: no-repeat; image-rendering: pixelated; flex-shrink: 0; }
-.recipe .r-info { flex: 1; }
-.recipe .r-name { font-size: 13px; font-weight: 700; }
-.recipe .r-ing { font-size: 11px; color: #9aa8c4; }
-.recipe .r-ing .ok { color: #69f0ae; }
-.recipe .r-ing .missing { color: #ff6d6d; }
-.recipe button, .btn {
-  padding: 6px 14px;
-  background: #2e7d32; color: #fff;
-  border: none; border-radius: 5px;
-  font-size: 12px; font-weight: 700; cursor: pointer;
+.recipe .icon { width: 32px; height: 32px; background: contain no-repeat center; image-rendering: pixelated; flex-shrink: 0; }
+.recipe .r-info { flex: 1; min-width: 0; }
+.recipe .r-name { font: 16px/1.2 var(--px-font); color: var(--px-cream); }
+.recipe .r-ing { font: 12px/1.4 var(--px-font); color: var(--px-muted); }
+.recipe .r-ing .ok { color: var(--px-accent); }
+.recipe .r-ing .missing { color: var(--px-danger); }
+.recipe .station { color: var(--px-wood-lit); }
+
+/* Buttons: a wooden block with a bevel and a dark outline */
+.btn, .recipe button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 7px 12px;
+  border: 2px solid var(--px-ink);
+  font: 16px/1 var(--px-font);
+  color: var(--px-ink);
+  background: var(--px-bar-wood);
+  box-shadow: inset 0 2px 0 #d6a985, inset 0 -2px 0 #a9724f;
+  cursor: pointer;
+  white-space: nowrap;
 }
-.recipe button:disabled { background: #444a58; cursor: not-allowed; }
-.recipe button:not(:disabled):hover { background: #43a047; }
-.btn.secondary { background: #37474f; }
-.btn.secondary:hover { background: #546e7a; }
-.btn.danger { background: #b71c1c; }
-.btn.danger:hover { background: #d32f2f; }
+.btn:hover, .recipe button:not(:disabled):hover { background: #cf9a70; }
+.btn:active, .recipe button:not(:disabled):active { transform: translate(1px, 1px); }
+.btn.secondary { color: var(--px-cream); background: var(--px-wood); box-shadow: inset 0 2px 0 #6a4a44, inset 0 -2px 0 #3a2528; }
+.btn.secondary:hover { background: #5e3f40; }
+.btn.danger { color: var(--px-cream-hi); background: var(--px-hp-mid); box-shadow: inset 0 2px 0 var(--px-hp), inset 0 -2px 0 var(--px-hp-dark); }
+.btn.danger:hover { background: var(--px-hp); }
+.btn:disabled, .recipe button:disabled {
+  color: var(--px-dim); background: #352a32;
+  box-shadow: inset 0 2px 0 #443640, inset 0 -2px 0 #241b22;
+  cursor: not-allowed; transform: none;
+}
 
 .skill-row {
   display: flex; align-items: center; gap: 10px;
-  padding: 8px; border-radius: 6px;
-  background: rgba(22, 28, 46, 0.8);
+  padding: 8px;
+  background: var(--px-field);
+  box-shadow: inset 0 0 0 2px var(--px-line);
   margin-bottom: 6px;
 }
-.skill-row .s-name { flex: 1; font-size: 13px; font-weight: 600; }
-.skill-row .s-desc { font-size: 11px; color: #9aa8c4; }
-.skill-row .s-lv { font-family: 'Press Start 2P', monospace; font-size: 10px; color: #ffd700; }
+.skill-row.is-locked { opacity: 0.6; }
+.skill-row .s-name { font: 16px/1.2 var(--px-font); color: var(--px-cream); }
+.skill-row .s-desc { font: 12px/1.4 var(--px-font); color: var(--px-muted); }
+.skill-row .s-desc .missing { color: var(--px-danger); }
+.skill-row .s-lv { font: 16px/1 var(--px-font); color: var(--px-accent); white-space: nowrap; }
 
-#map-window .map-container { line-height: 0; background: #050510; border: 1px solid #2a3a55; }
-#fullmap { max-width: 78vw; max-height: 62vh; image-rendering: pixelated; }
+#map-window .map-container { line-height: 0; background: #0c0810; box-shadow: inset 0 0 0 2px var(--px-ink), inset 0 0 0 4px var(--px-line); }
+#fullmap { display: block; max-width: 78vw; max-height: 62vh; image-rendering: pixelated; }
 
 /* Furnace */
-.furnace-layout { display: flex; align-items: center; gap: 18px; justify-content: center; }
-.furnace-col { display: flex; flex-direction: column; gap: 8px; align-items: center; }
-.furnace-arrow { font-size: 26px; color: #7ec8ff; }
-.furnace-progress { width: 120px; height: 10px; background: #101828; border-radius: 5px; overflow: hidden; border: 1px solid #2a3a55; }
-.furnace-progress .fill { height: 100%; background: #ff9800; width: 0; }
+.furnace-layout { display: flex; align-items: center; gap: 16px; justify-content: center; }
+.furnace-col { display: flex; flex-direction: column; gap: 6px; align-items: center; }
+.furnace-col .eq-label { font: 12px/1 var(--px-font); color: var(--px-muted); }
+.empty { font: 12px/1 var(--px-font); color: var(--px-dim); }
+.furnace-progress {
+  --c1: #ffd28a; --c2: #f08a3c; --c3: #b5502a; --c4: #6e2a1e;   /* ember */
+  width: 140px; height: 24px;
+  padding: 5px;
+  background: var(--px-panel);
+  box-shadow: inset 0 0 0 2px var(--px-line);
+}
+.furnace-progress .fill {
+  height: 14px; width: 0;
+  background: linear-gradient(180deg, var(--c1) 0 8%, var(--c2) 8% 42%, var(--c3) 42% 75%, var(--c4) 75%);
+}
 
 /* Floating combat text */
 .floating-text {
   position: absolute;
-  font-family: 'Press Start 2P', monospace;
-  font-size: 10px;
+  font: 16px/1 var(--px-font);
   pointer-events: none;
-  text-shadow: 1px 1px 0 #000;
+  text-shadow: 2px 2px 0 var(--px-ink);
   z-index: 15;
   white-space: nowrap;
   transform: translate(-50%, -50%);
 }
 
-/* Toasts */
+/* Toasts: a dark notice with a coloured marker square */
 #toasts {
-  position: absolute; top: 70px; left: 50%;
+  position: absolute; top: 76px; left: 50%;
   transform: translateX(-50%);
   display: flex; flex-direction: column; gap: 6px; align-items: center;
   pointer-events: none; z-index: 30;
 }
 .toast {
-  background: rgba(12, 16, 28, 0.92);
-  border: 1px solid #3a4a6a; border-left: 4px solid #7ec8ff;
-  border-radius: 6px; padding: 8px 16px;
-  font-size: 13px; animation: toast-in 0.25s ease-out;
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 14px;
+  background: rgba(23, 15, 28, 0.94);
+  box-shadow: inset 0 0 0 2px var(--px-ink), inset 0 0 0 4px var(--px-wood-edge);
+  font: 16px/1.2 var(--px-font);
+  color: var(--px-cream);
+  white-space: nowrap;
+  animation: toast-in 0.2s steps(3, end);
 }
-.toast.gold { border-left-color: #ffd700; }
-.toast.red { border-left-color: #ff5252; }
-@keyframes toast-in { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; } }
+.toast::before { content: ''; flex: none; width: 8px; height: 8px; background: var(--px-muted); }
+.toast.gold::before { background: var(--px-accent); }
+.toast.red::before { background: var(--px-hp); }
+@keyframes toast-in { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: none; } }
 
 /* Death overlay */
 #death-screen {
   position: absolute; inset: 0; z-index: 40;
   display: flex; flex-direction: column; align-items: center; justify-content: center;
-  background: rgba(80, 0, 0, 0.45);
-  gap: 18px;
+  background: rgba(80, 0, 0, 0.5);
+  gap: 24px;
 }
 #death-screen h1 {
-  font-family: 'Press Start 2P', monospace;
-  font-size: 34px; color: #ff5252;
-  text-shadow: 0 0 30px rgba(255, 0, 0, 0.6);
+  font: 48px/1 var(--px-font);
+  letter-spacing: 4px;
+  color: #ff6f60;
+  text-shadow: 5px 5px 0 #2a060c;
 }
+#death-screen .btn { font-size: 24px; padding: 12px 24px; }
 
 /* Help */
 .help-grid {
   display: grid; grid-template-columns: auto 1fr;
-  gap: 6px 16px; font-size: 13px;
+  gap: 4px 16px;
+  font: 16px/1.2 var(--px-font);
+  color: var(--px-muted);
 }
 .help-grid b {
-  font-family: 'Press Start 2P', monospace; font-size: 9px;
-  color: #ffd700; align-self: center;
+  font: 16px/1.2 var(--px-font);
+  color: var(--px-accent);
+  align-self: center;
+  white-space: nowrap;
 }
 
 /* Tooltip */
 #tooltip {
   position: absolute; z-index: 50;
-  background: rgba(8, 10, 18, 0.95);
-  border: 1px solid #4a5a7a; border-radius: 5px;
-  padding: 6px 10px;
-  font-size: 12px; pointer-events: none;
-  display: none; max-width: 260px;
+  padding: 8px 10px;
+  background: rgba(23, 15, 28, 0.96);
+  box-shadow: inset 0 0 0 2px var(--px-ink), inset 0 0 0 4px var(--px-wood-edge);
+  font: 12px/1.4 var(--px-font);
+  pointer-events: none;
+  display: none; max-width: 300px;
 }
-#tooltip .t-name { font-weight: 800; font-size: 13px; }
-#tooltip .t-desc { color: #9aa8c4; font-size: 11px; }
+#tooltip .t-name { font-size: 16px; line-height: 1.2; color: var(--px-cream); }
+#tooltip .t-desc { color: var(--px-muted); }
 
-.pause-menu { display: flex; flex-direction: column; gap: 10px; min-width: 300px; }
+.pause-menu { display: flex; flex-direction: column; gap: 8px; min-width: 320px; }
+.pause-menu .btn { padding: 10px 12px; }
+.greeting { margin-bottom: 10px; font: 12px/1.4 var(--px-font); font-style: normal; color: var(--px-muted); }
+
+/* ---------- Pixel icons (icons.ts publishes them as --icon-<name>) ---------- */
+.px-icon {
+  display: inline-block; flex: none;
+  width: 24px; height: 24px;
+  image-rendering: pixelated;
+}
+.px-icon-heart { background: var(--icon-heart) center / contain no-repeat; }
+.px-icon-sun { background: var(--icon-sun) center / contain no-repeat; }
+.px-icon-moon { background: var(--icon-moon) center / contain no-repeat; }
+.px-icon-trophy { background: var(--icon-trophy) center / contain no-repeat; }
+.px-icon-scroll { background: var(--icon-scroll) center / contain no-repeat; }
+.px-icon-save { background: var(--icon-save) center / contain no-repeat; }
+.px-icon-skull { background: var(--icon-skull) center / contain no-repeat; }
+.px-icon-boss { background: var(--icon-boss) center / contain no-repeat; }
+.px-icon-pick { background: var(--icon-pick) center / contain no-repeat; }
+.px-icon-ore { background: var(--icon-ore) center / contain no-repeat; }
+.px-icon-sword { background: var(--icon-sword) center / contain no-repeat; }
+.px-icon-shield { background: var(--icon-shield) center / contain no-repeat; }
+.px-icon-boot { background: var(--icon-boot) center / contain no-repeat; }
+.px-icon-sm { width: 16px; height: 16px; }
+.px-icon-lg { width: 48px; height: 48px; }
+.px-item { width: 24px; height: 24px; image-rendering: pixelated; flex: none; }
+
+/* ---------- Banners: signs that slide in at the top, one at a time ---------- */
+#banner-root {
+  position: absolute; top: 22px; left: 50%;
+  transform: translateX(-50%);
+  z-index: 35; pointer-events: none;
+  display: flex; flex-direction: column; align-items: center;
+}
+.banner { --px-border: 6px; --px-shadow-x: 6px; --px-shadow-y: 8px; }
+.banner > .px-shadow {
+  animation: banner-in 0.28s steps(5, end) both, banner-out 0.24s steps(4, end) forwards;
+  animation-delay: 0s, var(--banner-hold, 2200ms);
+}
+.banner-inner {
+  min-width: 320px;
+  padding: 10px 26px 12px;
+  align-items: center;
+}
+.banner-kicker {
+  display: flex; align-items: center; gap: 8px;
+  font: 16px/1 var(--px-font);
+  color: var(--px-muted);
+}
+.banner-title {
+  margin-top: 4px;
+  font: 24px/1.1 var(--px-font);
+  color: var(--px-cream);
+  text-shadow: 3px 3px 0 var(--px-text-shadow);
+  white-space: nowrap;
+}
+.banner-sub {
+  display: flex; align-items: center; gap: 16px; margin-top: 6px;
+  font: 16px/1 var(--px-font);
+  color: var(--px-cream-hi);
+  white-space: nowrap;
+}
+.reward { display: inline-flex; align-items: center; gap: 6px; }
+.banner--level .banner-title { font-size: 48px; color: var(--px-accent); }
+.banner--level .banner-kicker { color: var(--px-accent); }
+.banner--quest .banner-kicker, .banner--achievement .banner-kicker { color: var(--px-accent); }
+.banner--boss .banner-title, .banner--boss .banner-sub { color: var(--px-danger); }
+@keyframes banner-in { from { transform: translateY(-160%); } to { transform: none; } }
+@keyframes banner-out { from { transform: none; opacity: 1; } to { transform: translateY(-160%); opacity: 0; } }
+#toasts { transition: top 0.25s steps(5, end); }
+#toasts.has-banner { top: 196px; }
+
+/* ---------- Screen flash / saved stamp / flying rewards ---------- */
+#flash {
+  position: absolute; inset: 0; z-index: 60;
+  pointer-events: none;
+  background: var(--px-cream-hi);
+  opacity: 0;
+}
+#flash.is-on { animation: flash 0.2s steps(2, end) both; }
+@keyframes flash { from { opacity: 0.36; } to { opacity: 0; } }
+
+#stamp {
+  position: absolute; top: 252px; right: 18px; z-index: 32;
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 10px;
+  background: rgba(23, 15, 28, 0.94);
+  box-shadow: inset 0 0 0 2px var(--px-ink), inset 0 0 0 4px var(--px-wood-edge);
+  font: 16px/1 var(--px-font);
+  color: var(--px-accent);
+  opacity: 0; pointer-events: none;
+}
+#stamp.is-shown { opacity: 1; animation: stamp-in 1.6s steps(6, end) both; }
+@keyframes stamp-in {
+  0% { opacity: 0; transform: translateY(-8px); }
+  12% { opacity: 1; transform: none; }
+  80% { opacity: 1; transform: none; }
+  100% { opacity: 0; transform: none; }
+}
+
+#fly-layer { position: absolute; inset: 0; z-index: 45; pointer-events: none; }
+.fly-glyph { position: absolute; left: 0; top: 0; width: 14px; height: 14px; }
+.hud-stats.is-pop { animation: stat-pop 0.2s steps(2, end); }
+@keyframes stat-pop { from { transform: scale(1.08); } to { transform: none; } }
+
+/* ---------- Bar effects ----------
+   Level-up: the XP bar flashes at the brim and then drains in steps, and the
+   newest HP segment lights up. Low health: the HP bar blinks. */
+.bar.is-levelup .fill { transition: none; animation: fill-flash 0.32s steps(2, end); }
+.bar.is-drain .fill { transition: width 0.45s steps(10, end); }
+@keyframes fill-flash {
+  0% { filter: brightness(2.6) saturate(0.1); }
+  50% { filter: none; }
+  100% { filter: brightness(2.6) saturate(0.1); }
+}
+#hp-bar.is-levelup .fill::before {
+  content: '';
+  position: absolute; right: 0; top: 0; bottom: 0; width: 24px;
+  background: var(--px-cream-hi);
+  animation: seg-new 0.8s steps(6, end) both;
+}
+@keyframes seg-new { from { opacity: 1; } to { opacity: 0; } }
+.bar.is-low .fill { animation: low-hp 0.8s steps(1, end) infinite; }
+@keyframes low-hp { 0% { filter: brightness(0.5); } 50% { filter: none; } 100% { filter: brightness(0.5); } }
+.bar.is-low .label { color: var(--px-danger); }
+/* day / night icon beside the clock */
+.hud-stats .px-icon-moon { display: none; }
+.hud-stats.is-night .px-icon-sun { display: none; }
+.hud-stats.is-night .px-icon-moon { display: inline-block; }
+
+/* ---------- Hotbar: the chosen slot hops, arrived items pop in ---------- */
+.slot.is-hop { animation: slot-hop 0.26s steps(3, end); }
+@keyframes slot-hop { 0% { transform: translateY(-3px); } 50% { transform: translateY(-9px); } 100% { transform: translateY(-3px); } }
+.slot.is-pop .icon { animation: icon-pop 0.3s steps(3, end); }
+@keyframes icon-pop { from { transform: scale(1.6); } to { transform: scale(1); } }
+.slot .gain {
+  position: absolute; left: 50%; top: -4px;
+  transform: translateX(-50%);
+  font: 16px/1 var(--px-font);
+  color: var(--px-accent);
+  text-shadow: 2px 2px 0 var(--px-ink);
+  opacity: 0; pointer-events: none;
+  z-index: 2;
+}
+.slot .gain.is-gain { animation: gain-rise 0.75s steps(8, end) both; }
+@keyframes gain-rise {
+  0% { opacity: 1; transform: translate(-50%, 0); }
+  100% { opacity: 0; transform: translate(-50%, -24px); }
+}
+
+/* ---------- Floating text kinds ---------- */
+.floating-text.is-big { font-size: 24px; text-shadow: 3px 3px 0 var(--px-ink); }
+
+/* ---------- Death: the letters drop in one after another ---------- */
+#death-screen h1 { display: flex; gap: 6px; }
+#death-screen h1 span { display: inline-block; animation: letter-drop 0.45s steps(6, end) both; }
+#death-screen h1 .gap { width: 16px; }
+@keyframes letter-drop { from { transform: translateY(-80px); opacity: 0; } to { transform: none; opacity: 1; } }
+.death-note {
+  font: 16px/1 var(--px-font);
+  color: var(--px-cream);
+  text-shadow: 2px 2px 0 var(--px-ink);
+}
+
+/* ---------- Skill tree ---------- */
+.window h2 .h2-right { display: flex; align-items: center; gap: 14px; }
+.shards {
+  display: inline-flex; align-items: center; gap: 6px;
+  font: 16px/1 var(--px-font);
+  color: var(--px-cream-hi);
+  text-shadow: none;
+}
+.shards .px-shard { width: 14px; height: 14px; }
+.skill-tree { display: flex; gap: 24px; justify-content: center; }
+.skill-branch { display: flex; flex-direction: column; align-items: center; }
+.branch-name { margin-bottom: 8px; font: 12px/1 var(--px-font); color: var(--px-muted); }
+.skill-node {
+  width: 152px;
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  padding: 10px 8px;
+  background: var(--px-field);
+  box-shadow: inset 0 0 0 2px var(--px-line);
+  outline: none;
+}
+.skill-node.is-open { box-shadow: inset 0 0 0 2px var(--px-cream); }
+.skill-node.is-open:hover { background: #1c1322; transform: translateY(-2px); }
+.skill-node.is-maxed { box-shadow: inset 0 0 0 2px var(--px-wood-lit); }
+.skill-node.is-locked { opacity: 0.55; }
+.skill-portrait {
+  width: 60px; height: 60px;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--px-panel);
+  box-shadow: inset 0 0 0 2px var(--px-line);
+}
+.is-maxed .skill-portrait { background: #261a28; box-shadow: inset 0 0 0 2px var(--px-wood-lit); }
+.skill-node .s-name { font: 16px/1.15 var(--px-font); text-align: center; }
+.skill-pips { display: flex; flex-wrap: wrap; justify-content: center; gap: 2px; max-width: 110px; }
+.pip {
+  width: 8px; height: 8px;
+  background: #35283a;
+  clip-path: polygon(40% 0, 60% 0, 60% 20%, 80% 20%, 80% 40%, 100% 40%, 100% 60%, 80% 60%, 80% 80%, 60% 80%, 60% 100%, 40% 100%, 40% 80%, 20% 80%, 20% 60%, 0 60%, 0 40%, 20% 40%, 20% 20%, 40% 20%);
+}
+.pip.is-on { background: var(--px-accent); }
+.skill-action { min-height: 36px; display: flex; align-items: center; justify-content: center; }
+.skill-note { font: 12px/1.2 var(--px-font); color: var(--px-dim); text-align: center; }
+.skill-note.is-max { font-size: 16px; color: var(--px-accent); }
+/* link between a skill and the one it unlocks: grey, moss green once the parent is learned */
+.skill-link { position: relative; width: 4px; height: 24px; background: #35283a; }
+.skill-link.is-open { background: var(--px-accent); }
+.skill-link i { position: absolute; left: -4px; top: 50%; margin-top: -6px; width: 12px; height: 12px; background: inherit; }
+#tooltip .t-lv { font-size: 12px; color: var(--px-muted); }
+#tooltip .t-next { font-size: 12px; line-height: 1.4; color: var(--px-accent); }
+#tooltip .is-locked { color: var(--px-danger); }
+
+@media (prefers-reduced-motion: reduce) {
+  .menu-item.is-selected .menu-cursor,
+  .bar.is-low .fill, .bar.is-levelup .fill, #hp-bar.is-levelup .fill::before,
+  .slot.is-hop, .slot.is-pop .icon, .slot .gain.is-gain,
+  #death-screen h1 span, #stamp.is-shown, .hud-stats.is-pop, #flash.is-on,
+  .banner > .px-shadow, #toasts { animation: none; transition: none; }
+}
+
+/* ---------- Main menu ---------- */
+#main-menu {
+  position: absolute; inset: 0; z-index: 90;
+  background: var(--px-night);
+  opacity: 0;
+  transition: opacity 0.4s;
+}
+#main-menu.is-ready { opacity: 1; }
+#main-menu.is-hidden { opacity: 0; pointer-events: none; }
+#main-menu.is-gone { display: none; }
+#main-menu.is-busy { pointer-events: none; }   /* game is loading: look, don't touch */
+
+/* The drafted artwork is painted by menu.ts into this viewport-sized canvas
+   (fitted, bands continue the cave walls). */
+.menu-backdrop { position: absolute; inset: 0; width: 100%; height: 100%; }
+
+/* Letterbox bands: shadow increasing towards the screen edges (band widths
+   come from menu.ts as --band-x / --band-y). */
+.menu-shade {
+  position: absolute; inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(90deg, rgba(12, 7, 16, 0.8), rgba(12, 7, 16, 0)) left / var(--band-x, 0px) 100% no-repeat,
+    linear-gradient(270deg, rgba(12, 7, 16, 0.8), rgba(12, 7, 16, 0)) right / var(--band-x, 0px) 100% no-repeat,
+    linear-gradient(180deg, rgba(12, 7, 16, 0.8), rgba(12, 7, 16, 0)) top / 100% var(--band-y, 0px) no-repeat,
+    linear-gradient(0deg, rgba(12, 7, 16, 0.8), rgba(12, 7, 16, 0)) bottom / 100% var(--band-y, 0px) no-repeat;
+}
+
+/* Fixed 1280x720 composition, scaled uniformly and centred by menu.ts
+   (--stage-scale, --stage-x, --stage-y); the loading screen shares the grid. */
+.menu-stage, .loading-stage {
+  position: absolute; left: 0; top: 0;
+  width: 1280px; height: 720px;
+  transform: translate(var(--stage-x, 0px), var(--stage-y, 0px)) scale(var(--stage-scale, 1));
+  transform-origin: 0 0;
+}
+.menu-hp {
+  position: absolute; left: 477px; top: 37px;
+  width: 317px; height: 59px;
+}
+.menu-hp .px-frame { height: 100%; }
+.menu-panel {
+  position: absolute; left: 128px; bottom: 24px;
+  width: 320px;
+}
+.menu-panel .px-inner { min-height: 224px; padding: 26px 12px 6px 16px; }   /* first cap top at y=482, 48px rows */
+.menu-panel.is-compact .px-inner { padding-top: 24px; }                  /* 38px rows: same panel height */
+
+.menu-list { display: flex; flex-direction: column; }
+.menu-list.is-entering { animation: menu-in 0.14s ease-out; }
+@keyframes menu-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.menu-item {
+  position: relative;
+  display: flex; align-items: flex-start;
+  height: 48px;
+  color: var(--px-cream);
+  font: 44px/1 var(--px-font);
+  white-space: nowrap;
+  cursor: pointer;
+  outline: none;
+  text-shadow: 5px 5px 0 var(--px-text-shadow);
+  -webkit-text-stroke: 1px currentColor;
+}
+/* Silkscreen caps are 5/8 em: a line box of that height makes the caps start at the row top */
+.menu-item > span:not(.menu-cursor) { line-height: 0.625; }
+.menu-item.is-selected { color: var(--px-accent); transform: translateX(6px); }
+.menu-item.is-disabled { color: var(--px-dim); cursor: not-allowed; }
+.menu-cursor {                  /* stepped pixel triangle marking the selection */
+  position: absolute; left: -16px; top: 4px;
+  width: 12px; height: 20px;
+  background: currentColor;
+  clip-path: polygon(0 0, 33.34% 0, 33.34% 20%, 66.67% 20%, 66.67% 40%, 100% 40%, 100% 60%, 66.67% 60%, 66.67% 80%, 33.34% 80%, 33.34% 100%, 0 100%);
+}
+.menu-item:not(.is-selected) .menu-cursor { visibility: hidden; }
+
+/* Sub-screens use smaller rows so the panel keeps its size */
+.menu-list--compact .menu-item { align-items: center; height: 38px; font-size: 28px; text-shadow: 3px 3px 0 var(--px-text-shadow); -webkit-text-stroke: 0; }
+.menu-list--compact .menu-cursor { left: -13px; top: 50%; width: 9px; height: 15px; margin-top: -7.5px; }
+.menu-value { margin-left: auto; padding-left: 12px; color: var(--px-cream-hi); }
+.menu-value.is-off { color: var(--px-dim); }
+
+/* Input rows: a small label above a full-width field (after the compact rule on purpose) */
+.menu-list .menu-item--field { display: block; height: auto; padding: 2px 0 4px; cursor: text; }
+.menu-field-label {
+  display: block; margin-bottom: 4px;
+  font: 16px/18px var(--px-font);
+  color: var(--px-muted);
+  text-shadow: 2px 2px 0 var(--px-text-shadow);
+}
+.menu-item--field.is-selected .menu-field-label { color: var(--px-accent); }
+.px-input {
+  display: block; width: 100%; height: 30px;
+  padding: 0 8px;
+  border: 0; border-radius: 0; outline: none;
+  background: #120b16;
+  box-shadow: inset 0 0 0 3px var(--px-ink), inset 0 0 0 4px var(--px-wood-edge);
+  color: var(--px-cream);
+  font: 16px/24px var(--px-font);
+  caret-color: var(--px-accent);
+}
+.px-input::placeholder { color: var(--px-dim); }
+.px-input:focus { box-shadow: inset 0 0 0 3px var(--px-ink), inset 0 0 0 4px var(--px-bar-wood); }
+.px-input::selection { background: var(--px-accent); color: var(--px-ink); }
+
+/* One- or two-line description pinned to the bottom of the panel:
+   item hints and boot errors */
+.menu-caption {
+  margin-top: auto;
+  padding-top: 6px;
+  font: 16px/18px var(--px-font);
+  color: var(--px-muted);
+  text-shadow: 2px 2px 0 var(--px-text-shadow);
+  overflow-wrap: anywhere;
+}
+.menu-caption:empty { display: none; }
+.menu-caption.is-error { color: var(--px-danger); }
+
+.menu-toast {
+  position: absolute; left: 50%; bottom: 36px;
+  transform: translateX(-50%);
+  padding: 10px 16px;
+  background: rgba(23, 15, 28, 0.94);
+  box-shadow: inset 0 0 0 3px var(--px-ink), inset 0 0 0 4px var(--px-wood-edge);
+  font: 16px/18px var(--px-font);
+  color: var(--px-cream);
+  text-shadow: 2px 2px 0 var(--px-text-shadow);
+  white-space: nowrap;
+  pointer-events: none; z-index: 5;
+  opacity: 0; transition: opacity 0.2s;
+}
+.menu-toast.is-shown { opacity: 1; }
+
+@media (prefers-reduced-motion: reduce) {
+  #main-menu, #loading, .menu-toast, #loading-fill { transition: none; }
+  .menu-list.is-entering { animation: none; }
+}
+
+/* ---------- Player 2 HUD panel (co-op) ---------- */
+#p2-panel {
+  display: flex; flex-direction: column; gap: 4px;
+  margin-top: 6px; padding: 6px 8px;
+  background: rgba(23, 15, 28, 0.94);
+  box-shadow: inset 0 0 0 2px var(--px-ink), inset 0 0 0 4px var(--px-wood-edge);
+  pointer-events: none;
+}
+#p2-panel .p2-tag { font: 12px/1 var(--px-font); color: var(--px-accent); }
+#p2-panel .bar { --px-shadow-x: 0px; --px-shadow-y: 0px; width: 172px; }
+#p2-panel .px-frame--bar { padding: 1px; }
+#p2-panel .px-wood--bar { --px-wood-t: 2px; }
+#p2-panel .px-track { padding: 2px 3px 0; }
+#p2-panel .fill { height: 8px; }
+#p2-panel .label { font-size: 12px; text-shadow: 1px 1px 0 var(--px-text-shadow); }
+
+/* ---------- Floating player labels ---------- */
+.player-label {
+  position: absolute;
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+  transform: translate(-50%, -100%);
+  pointer-events: none; z-index: 12;
+  text-shadow: 2px 2px 0 var(--px-ink);
+  white-space: nowrap;
+}
+.player-label .pl-name { font: 12px/1 var(--px-font); color: var(--px-accent); }
+.player-label .pl-sub { font: 12px/1 var(--px-font); color: var(--px-cream); }
 
 @media (max-width: 900px) {
   .inv-grid { grid-template-columns: repeat(6, 46px); }
+  .hud-stats { width: auto; }
   #minimap { width: 140px; height: 92px; }
+}
+
+/* ---------- Menu gimmicks ----------
+   Fireflies drift over the cave (menu.ts paints them at a low frame rate), the
+   selection arrow bobs, and the pickaxe is the mouse pointer (icons.ts sets
+   --px-cursor). */
+.menu-fireflies { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.menu-item.is-selected .menu-cursor { animation: cursor-bob 0.5s steps(1, end) infinite; }
+@keyframes cursor-bob { 0% { transform: translateX(0); } 50% { transform: translateX(3px); } 100% { transform: translateX(0); } }
+
+/* The pickaxe points wherever the UI is clicked; text fields keep their caret. */
+#main-menu, .menu-item, .window, .btn, .tab, .slot, .close-btn, .skill-node { cursor: var(--px-cursor, pointer); }
+.px-input, .menu-item--field { cursor: text; }
+@media (prefers-reduced-motion: reduce) {
+  .menu-item.is-selected .menu-cursor { animation: none; }   /* its rule sits above, so switch it off here */
 }

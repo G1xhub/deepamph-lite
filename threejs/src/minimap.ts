@@ -37,14 +37,16 @@ export class Minimap {
       const ty0 = Math.floor(y / SCALE), ty1 = Math.max(ty0, Math.floor((y + 1) / SCALE) - 1);
       for (let x = 0; x < W; x++) {
         const tx0 = Math.floor(x / SCALE), tx1 = Math.max(tx0, Math.floor((x + 1) / SCALE) - 1);
-        const fg = w.get(tx0, ty0);
-        const wall = w.getWall(tx0, ty0);
         let c: [number, number, number] | undefined;
-        if (fg !== B.AIR && fg !== B.WATER) c = RGB.get(fg);
-        else if (fg === B.WATER) c = RGB.get(B.WATER);
-        else if (wall !== B.AIR) {
-          const wc = RGB.get(wall);
-          if (wc) c = [wc[0] * 0.45, wc[1] * 0.45, wc[2] * 0.45];
+        if (w.isExplored(tx0, ty0)) {
+          const fg = w.get(tx0, ty0);
+          const wall = w.getWall(tx0, ty0);
+          if (fg !== B.AIR && fg !== B.WATER) c = RGB.get(fg);
+          else if (fg === B.WATER) c = RGB.get(B.WATER);
+          else if (wall !== B.AIR) {
+            const wc = RGB.get(wall);
+            if (wc) c = [wc[0] * 0.45, wc[1] * 0.45, wc[2] * 0.45];
+          }
         }
         const i = (y * W + x) * 4;
         data[i] = c ? c[0] : 8;
@@ -57,18 +59,20 @@ export class Minimap {
     this.ctx.putImageData(this.img, 0, 0);
   }
 
-  /** Update one tile's pixel after an edit. */
+  /** Update one tile's pixel after an edit or reveal. */
   updateTile(tx: number, ty: number): void {
     const x = Math.floor(tx * SCALE), y = Math.floor(ty * SCALE);
     if (x < 0 || y < 0 || x >= this.canvas.width || y >= this.canvas.height) return;
-    const fg = this.world.get(tx, ty);
-    const wall = this.world.getWall(tx, ty);
     let c: [number, number, number] | undefined;
-    if (fg !== B.AIR && fg !== B.WATER) c = RGB.get(fg);
-    else if (fg === B.WATER) c = RGB.get(B.WATER);
-    else if (wall !== B.AIR) {
-      const wc = RGB.get(wall);
-      if (wc) c = [wc[0] * 0.45, wc[1] * 0.45, wc[2] * 0.45];
+    if (this.world.isExplored(tx, ty)) {
+      const fg = this.world.get(tx, ty);
+      const wall = this.world.getWall(tx, ty);
+      if (fg !== B.AIR && fg !== B.WATER) c = RGB.get(fg);
+      else if (fg === B.WATER) c = RGB.get(B.WATER);
+      else if (wall !== B.AIR) {
+        const wc = RGB.get(wall);
+        if (wc) c = [wc[0] * 0.45, wc[1] * 0.45, wc[2] * 0.45];
+      }
     }
     const i = (y * this.canvas.width + x) * 4;
     this.img.data[i] = c ? c[0] : 8;

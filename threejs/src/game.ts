@@ -1,80 +1,167 @@
-// Game orchestration: fixed-timestep sim, camera & zoom, input, combat,
-// furnaces, save/load, and the render pipeline wiring all systems together.
+// Game orchestration: fixed-timestep loop, camera & zoom (single, shared
+// co-op and online follow modes), per-player input/interaction, combat,
+// furnaces, save/load, the online netcode wiring and the render pipeline.
+//
+// World state is accessed through a WorldView: the local `Simulation` in
+// single player / co-op, or the network mirror (arrays fed by server
+// messages) in online mode. The authority split is Terraria-style:
+//   server: tiles, time, mobs/bosses, crops, furnaces, action validation
+//   client: own player physics, inventory/XP/skills/quests, loot rolls
 
 import * as THREE from 'three';
-import { B, PlayerState, FurnaceState, Mob, Boss, BossType, Npc, Crop, GameStats } from './types';
+import { B, PlayerState, FurnaceState, Mob, Boss, Npc, Crop, GameStats, MobType, BossType } from './types';
 import { World } from './world';
-import { generateWorld, placeTree, mulberry32 } from './worldgen';
+import { generateWorld, mulberry32, buildVillages, biomeAtRatio } from './worldgen';
 import { Lighting, dayFactor } from './lighting';
 import { buildAtlas, Atlas } from './atlas';
 import { ChunkManager } from './chunks';
 import { Sky } from './sky';
-import { SpriteBatch, Particles, MobSystem, BossSystem, NpcSystem, updatePlayer, lightTint, InputState } from './entities';
+import {
+  SpriteBatch, Particles, renderMobs, renderBosses, renderNpcs, renderCrops, lightTint,
+} from './entities';
+import { updatePlayer, mobAt, bossAt, npcNear } from './sim/entities';
+import type { MobProj } from './sim/entities';
 import { Interaction } from './interaction';
 import { Minimap } from './minimap';
 import { UI } from './ui';
+import { Simulation, WorldView, makePlayer } from './sim/simulation';
+import { MouseKeyboardInput, KeyboardInput, InputSource, InputFrame, InputAction, IDLE_FRAME } from './input';
+import { NetClient } from './net/client';
+import type { ServerMsg, RemotePlayerInfo, PlayerNetState } from './net/protocol';
+import { saveGame, loadSave, worldFromSave, deleteSave, QuestSave } from './save';
+import { rleDecode } from './sim/rle';
 import {
-  ITEM_DEFS, MOB_STATS, LOOT_TABLES, XP_KILL_MOB, RECIPES, SKILL_INFO,
+  ITEM_DEFS, LOOT_TABLES, RECIPES, SKILL_INFO,
   TIME_PER_TICK, DAY_LENGTH, PLAYER_W, PLAYER_H, BASE_MINING_DELAY, isSolid, itemName,
-  BOSS_STATS, NPC_DEFS, SPELLS, CROP_DEFS, FISH_TABLE,
-  TUTORIAL_QUESTS, EXPLORATION_QUESTS, BOUNTY_QUESTS, ACHIEVEMENTS,
+  BOSS_STATS, NPC_DEFS, SPELLS, CROP_DEFS, FISH_TABLE, REVEAL_RADIUS,
+  TUTORIAL_QUESTS, EXPLORATION_QUESTS, BOUNTY_QUESTS, ACHIEVEMENTS, MOB_STATS,
 } from './constants';
 import type { QuestDef } from './types';
-import { saveGame, loadSave, worldFromSave, deleteSave, QuestSave } from './save';
-import { buildVillages } from './worldgen';
 import { initAudio, playSound, startMusic } from './sound';
+import { stashMenuError } from './menu';
+import type { MenuChoice } from './menu';
 
 const BASE_VIEW_H = 42;       // visible tiles (vertically) at zoom 1
 const TICK_MS = 1000 / 60;
+const COOP_MIN_ZOOM = 0.3;
+const COOP_RESPAWN_TICKS = 180;   // 3 s
+const SHAKE_MS = 220;            // camera shake after taking damage
+const ZOOM_PULSE_MS = 260;       // zoom punch on level-up
+const HIT_STOP_MS = 60;          // the simulation stands still for a moment on level-up
+const XP_FLOAT_MIN = 10;         // XP gains this big show as a green number
+
+export type GameMode = 'single' | 'coop' | 'online';
+
+/** One human player on this machine (primary owns the UI windows). */
+interface LocalPlayer {
+  state: PlayerState;
+  interaction: Interaction;
+  input: InputSource;
+  dead: boolean;
+  deadTicks: number;
+  fishing: { timer: number; duration: number } | null;
+  frame: InputFrame;    // last polled input frame
+  lastRevealX: number;  // fog of war: last tile the reveal circle centered on
+  lastRevealY: number;
+}
+
+interface Projectile {
+  x: number; y: number; vx: number; vy: number; life: number;
+  dmg: number;              // from the SPELLS def (spell.dmg)
+  owner: LocalPlayer;
+}
+
+/** A remote player as seen by this client (positions lerped for rendering). */
+interface RemotePlayerClient {
+  id: number;
+  name: string;
+  s: PlayerNetState;
+  rx: number;
+  ry: number;
+}
 
 export class Game {
+  // ---- rendering ----
   private renderer!: THREE.WebGLRenderer;
   private scene!: THREE.Scene;
   private camera!: THREE.OrthographicCamera;
   private atlas!: Atlas;
-  private world!: World;
-  private lighting!: Lighting;
   private chunks!: ChunkManager;
   private sky!: Sky;
   private minimap!: Minimap;
   private batch!: SpriteBatch;
-  private mobs = new MobSystem();
-  private bossSys = new BossSystem();
-  private npcSys = new NpcSystem();
-  private crops: Crop[] = [];
-  private projectiles: { x: number; y: number; vx: number; vy: number; life: number }[] = [];
-  private fishing: { timer: number; duration: number } | null = null;
-  private bossAttackAt = 0;
-  private npcInteractAt = 0;
+  private particles = new Particles();
+  private projectiles: Projectile[] = [];
+
+  // ---- mode & world view ----
+  private mode: GameMode = 'single';
+  private view: WorldView | null = null;
+  private sim: Simulation | null = null;
+
+  // ---- online state ----
+  private net: NetClient | null = null;
+  private myId = -1;
+  private netMobs: Mob[] = [];
+  private netBosses: Boss[] = [];
+  private netProjs: MobProj[] = [];
+  private netNpcs: Npc[] = [];
+  private netCrops: Crop[] = [];
+  private netFurnaces = new Map<string, FurnaceState>();
+  private netWorld: World | null = null;
+  private netLighting: Lighting | null = null;
+  private remotePlayers = new Map<number, RemotePlayerClient>();
+  private mobLerp = new Map<number, { x: number; y: number }>();
+  private bossLerp = new Map<number, { x: number; y: number }>();
+
+  // ---- players ----
+  private players: LocalPlayer[] = [];
+  private get primary(): LocalPlayer { return this.players[0]; }
+
+  // ---- UI-owned content ----
+  private ui!: UI;
   private questState: QuestSave = { progress: {}, done: [] };
   private achievements = new Set<string>();
   private stats: GameStats = { gathered: {}, crafted: 0, built: 0, kills: 0, bossesKilled: 0, biomes: [] };
-  private biomeCheckAt = 0;
-  private particles = new Particles();
-  private interaction!: Interaction;
-  private ui!: UI;
-  private player!: PlayerState;
-  private furnaces = new Map<string, FurnaceState>();
+  private tradeNpcIndex = 0;
   private openFurnaceKey: string | null = null;
+  private bossAttackAt = 0;
+  private npcInteractAt = 0;
 
+  // ---- camera & loop ----
   private camX = 0; private camY = 0;
-  private zoom = 1; private targetZoom = 1;
-  private keys: Record<string, boolean> = {};
-  private mouse = { x: 0, y: 0, left: false, right: false, inside: false };
+  private zoom = 1; private userZoom = 1;
+  private camLeft = 0; private camRight = 1; private camTop = 0; private camBottom = -1;
   private acc = 0;
   private lastTime = 0;
   private frameCount = 0;
   private fps = 60;
   private fpsTime = 0;
+  private frames = 0;
   private uiRefresh = 0;
   private mapRefresh = 0;
-  private dead = false;
   private running = false;
   private audioStarted = false;
-  private natureRng = mulberry32(12345);
+  private disposed = false;
+
+  // ---- screen feedback ----
+  private hitStopMs = 0;
+  private shakeUntil = 0;
+  private shakeMag = 0;
+  private zoomPulseUntil = 0;
+  private lowHpBeep = 0;
+
+  // WorldView plumbing — every consumer goes through these.
+  private get world(): World { return this.view!.world; }
+  private get lighting(): Lighting { return this.view!.lighting; }
+  private get mobs(): Mob[] { return this.view!.mobs; }
+  private get bosses(): Boss[] { return this.view!.bosses; }
+  private get npcs(): Npc[] { return this.view!.npcs; }
+  private get crops(): Crop[] { return this.view!.crops; }
 
   // ------------------------------------------------------------------ init
-  async init(onProgress: (f: number, label: string) => void): Promise<void> {
+  async init(onProgress: (f: number, label: string) => void, config: MenuChoice): Promise<void> {
+    this.mode = config.mode;
+
     onProgress(0.01, 'Painting textures…');
     await frame();
     this.atlas = buildAtlas();
@@ -94,118 +181,215 @@ export class Game {
     this.camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 1000);
     this.camera.position.z = 500;
 
-    // world: load save if present, else generate
-    let spawnX: number, spawnY: number;
-    const save = loadSave();
-    if (save) {
-      onProgress(0.05, 'Loading saved world…');
+    // ---- world acquisition ----
+    let world: World;
+    let npcs: Npc[] = [];
+    let playerStates: PlayerState[] = [];
+    let savedCrops: Crop[] = [];
+    let savedFurnaces: [string, FurnaceState][] = [];
+
+    if (this.mode === 'online') {
+      onProgress(0.05, 'Verbinde mit Server…');
+      this.net = new NetClient();
+      const welcome = await this.net.connect(
+        config.address ?? '', config.name ?? 'Spieler',
+        (f, l) => onProgress(0.05 + f * 0.4, l)
+      );
+      this.myId = welcome.playerId;
+      onProgress(0.5, 'Welt wird dekodiert…');
       await frame();
-      this.world = worldFromSave(save);
-      this.player = save.player;
-      if (this.player.mana === undefined) {
-        this.player.mana = 50; this.player.maxMana = 50;
-        this.player.spellIndex = 0; this.player.spellCooldown = 0;
-      }
-      this.npcSys.npcs = (save.npcs && save.npcs.length > 0) ? save.npcs : buildVillages(this.world, mulberry32(this.world.seed));
-      this.crops = save.crops ?? [];
-      this.questState = save.quests ?? { progress: {}, done: [] };
-      this.achievements = new Set(save.achievements ?? []);
-      this.stats = save.stats ?? { gathered: {}, crafted: 0, built: 0, kills: 0, bossesKilled: 0, biomes: [] };
-      spawnX = this.player.x; spawnY = this.player.y;
-      this.furnaces = new Map(Object.entries(save.furnaces || {}));
+      this.netWorld = new World();
+      this.netWorld.seed = welcome.seed;
+      this.netWorld.time = welcome.time;
+      rleDecode(welcome.tiles, this.netWorld.tiles);
+      rleDecode(welcome.walls, this.netWorld.walls);
+      this.netWorld.computeAllColumns();
+      world = this.netWorld;
+      this.netNpcs = welcome.npcs;
+      this.netCrops.length = 0;
+      this.netCrops.push(...welcome.crops);
+      for (const [k, f] of Object.entries(welcome.furnaces || {})) this.netFurnaces.set(k, f);
+      npcs = this.netNpcs;
+      playerStates = [makePlayer(welcome.spawn.x, welcome.spawn.y)];
+      for (const rp of welcome.players) this.addRemotePlayer(rp);
+      this.net.onClose = () => {
+        if (this.disposed) return;
+        stashMenuError('Verbindung zum Server verloren');
+        location.reload();
+      };
     } else {
-      const res = await generateWorld(Date.now() % 2147483647, (f, l) => onProgress(0.05 + f * 0.55, l));
-      this.world = res.world;
-      spawnX = res.spawnX + 0.25;
-      spawnY = res.spawnY;
-      this.player = this.makePlayer(spawnX, spawnY);
-      this.npcSys.npcs = res.npcs;
+      // "New Game" starts a fresh world even when a save exists
+      const save = config.fresh ? null : loadSave();
+      if (save) {
+        onProgress(0.05, 'Loading saved world…');
+        await frame();
+        world = worldFromSave(save);
+        const p0 = save.player;
+        if (p0.mana === undefined) {
+          p0.mana = 50; p0.maxMana = 50;
+          p0.spellIndex = 0; p0.spellCooldown = 0;
+        }
+        npcs = (save.npcs && save.npcs.length > 0) ? save.npcs : buildVillages(world, mulberry32(world.seed));
+        savedCrops = save.crops ?? [];
+        savedFurnaces = Object.entries(save.furnaces || {});
+        this.questState = save.quests ?? { progress: {}, done: [] };
+        this.achievements = new Set(save.achievements ?? []);
+        this.stats = save.stats ?? { gathered: {}, crafted: 0, built: 0, kills: 0, bossesKilled: 0, biomes: [] };
+        p0.spawnX = p0.x; p0.spawnY = p0.y;
+        playerStates = [p0];
+      } else {
+        const res = await generateWorld(Date.now() % 2147483647, (f, l) => onProgress(0.05 + f * 0.55, l));
+        world = res.world;
+        npcs = res.npcs;
+        playerStates = [makePlayer(res.spawnX + 0.25, res.spawnY)];
+      }
+      // second co-op player spawns next to the first
+      if (this.mode === 'coop') {
+        const a = playerStates[0];
+        playerStates.push(makePlayer(a.x + 2.5, a.y));
+      }
     }
 
     onProgress(0.65, 'Computing lighting…');
     await frame();
-    this.lighting = new Lighting(this.world);
-    this.lighting.computeInitial();
+    const lighting = new Lighting(world);
+    lighting.computeInitial();
+    // fog of war: everything daylight touches is explored (surface crust);
+    // caves stay sealed → hidden until the player walks into them
+    world.revealBySkyLight(lighting.sky);
+
+    // ---- local players (interaction + input wiring) ----
+    for (const ps of playerStates) {
+      const lp: LocalPlayer = {
+        state: ps, interaction: null!, input: null!,
+        dead: false, deadTicks: 0, fishing: null, frame: IDLE_FRAME,
+        lastRevealX: -1, lastRevealY: -1,
+      };
+      lp.interaction = new Interaction(world, lighting, this.interactionEvents(lp));
+      lp.input = this.makeInputSource(this.players.length, lp);
+      this.players.push(lp);
+    }
 
     onProgress(0.8, 'Building chunks…');
     await frame();
-    this.chunks = new ChunkManager(this.scene, this.world, this.lighting, this.atlas);
-    this.chunks.buildInitial(this.player.x, this.player.y);
+    this.chunks = new ChunkManager(this.scene, world, lighting, this.atlas);
+    this.chunks.buildInitial(this.primary.state.x, this.primary.state.y);
 
     this.sky = new Sky(this.scene);
-    this.minimap = new Minimap(this.world);
+    this.minimap = new Minimap(world);
+    world.onReveal = (x, y) => this.minimap.updateTile(x, y);
+    // block edits (mining/placing/tree growth) also refresh the maps
+    world.recorder = (x, y) => this.minimap.updateTile(x, y);
     this.batch = new SpriteBatch(this.scene, this.atlas);
-    this.interaction = new Interaction(this.world, this.lighting, {
-      onXp: (a) => this.addXp(a),
-      onParticles: (x, y, c) => this.particles.burst(x, y, c),
-      onFloatingText: (x, y, t, c) => this.floatTextAtWorld(x, y, t, c),
-      onSound: (s) => playSound(s),
-      onInventoryChanged: () => { this.uiRefresh = 1000; },
-      onMobKilled: (m) => this.onMobKilled(m),
-      onFurnaceOpen: (x, y) => this.openFurnace(x, y),
-      onPlaced: (id, x, y) => this.onPlaced(id, x, y),
-      onGathered: (id, n) => this.onGathered(id, n),
-      onHoeUsed: (x, y) => this.hoeUsed(x, y),
-      onSeedPlanted: (x, y, seed) => this.plantSeed(x, y, seed),
-      onCropHarvested: (x, y) => this.harvestCrop(x, y),
-    });
 
-    this.mobs.populate(this.world, 110);
-    this.player.spawnX = spawnX;
-    this.player.spawnY = spawnY;
+    // ---- world view: local simulation or network mirror ----
+    if (this.mode === 'online') {
+      this.netLighting = lighting;
+      this.view = {
+        world, lighting,
+        mobs: this.netMobs, bosses: this.netBosses, npcs: this.netNpcs,
+        crops: this.netCrops, furnaces: this.netFurnaces,
+        mobProjs: this.netProjs,
+      };
+    } else {
+      this.sim = new Simulation(world, lighting, npcs, {
+        onPlayerHit: (ps, dmg, kx, ky) => {
+          const lp = this.players.find(x => x.state === ps);
+          if (lp) this.damagePlayer(lp, dmg, kx, ky);
+        },
+        onBossSummoned: () => { /* the HUD announces the boss (see UI.refreshPlayer) */ },
+      });
+      this.view = this.sim;
+      for (const lp of this.players) this.sim.addPlayer(lp.state);
+      this.sim.populate(110);
+      // restore crops + furnaces from the save into the fresh simulation
+      this.sim.crops.push(...savedCrops);
+      for (const [k, f] of savedFurnaces) this.sim.furnaces.set(k, f);
+    }
 
     this.ui = new UI(this.atlas, {
       canCraft: (r) => this.canCraft(r),
       onCraft: (r) => this.doCraft(r),
       onBuySkill: (s) => this.buySkill(s),
       onSlotClick: (i) => this.slotClick(i),
-      onSelectSlot: (s) => { this.player.selectedSlot = s; this.uiRefresh = 1000; },
+      onSelectSlot: (s) => { this.primary.state.selectedSlot = s; this.uiRefresh = 1000; },
       onFurnaceInsert: (w) => this.furnaceInsert(w),
       onFurnaceTake: () => this.furnaceTake(),
       onSave: () => this.doSave(),
       onLoad: () => this.doLoad(),
       onNewWorld: () => { deleteSave(); location.reload(); },
-      onRespawn: () => this.respawn(),
-      getFurnace: () => (this.openFurnaceKey ? this.furnaces.get(this.openFurnaceKey) ?? null : null),
+      onRespawn: () => this.respawnPlayer(this.primary),
+      getFurnace: () => (this.openFurnaceKey ? this.view!.furnaces.get(this.openFurnaceKey) ?? null : null),
       getMinimap: () => this.minimap,
       getQuestData: () => this.questData(),
       onTrade: (npcIndex, tradeIndex) => this.doTrade(npcIndex, tradeIndex),
       getTradeNpc: () => {
         const idx = this.tradeNpcIndex;
-        const npc = this.npcSys.npcs[idx];
+        const npc = this.npcs[idx];
         return npc ? { npc, index: idx } : null;
       },
       getBoss: () => {
-        const b = this.bossSys.bosses[0];
+        const b = this.bosses[0];
         return b ? { name: BOSS_STATS[b.type].name, frac: b.life / b.maxLife } : null;
       },
-      getSpell: () => SPELLS[this.player?.spellIndex ?? 0]?.name ?? '—',
+      getSpell: () => SPELLS[this.primary.state.spellIndex]?.name ?? '—',
+      canSave: () => this.mode === 'single',
     });
 
     this.bindInput();
-    this.ui.toast('Hold LMB to mine · RMB to place blocks');
+    this.ui.toast(
+      this.mode === 'coop'
+        ? 'Lokal Co-op · P1: WASD+Maus · P2: Pfeile + IJKL + U/O'
+        : this.mode === 'online'
+          ? 'Online · Verbunden!'
+          : 'Hold LMB to mine · RMB to place blocks'
+    );
     window.addEventListener('resize', () => this.onResize());
     this.onResize();
 
-    this.camX = this.player.x;
-    this.camY = this.player.y;
+    // camera & leash rect start covering the whole world
+    this.camX = this.primary.state.x;
+    this.camY = this.primary.state.y;
+    this.camLeft = 0;
+    this.camRight = world.w;
+    this.camTop = 0;
+    this.camBottom = -world.h;
+
     this.uiRefresh = 1000;
     onProgress(1, 'Ready');
   }
 
-  private makePlayer(x: number, y: number): PlayerState {
-    const inv: (PlayerState['inventory'][number])[] = new Array(30).fill(null);
-    inv[0] = { id: B.WOOD_PICKAXE, count: 1 };
-    inv[1] = { id: B.WOOD_AXE, count: 1 };
-    inv[2] = { id: B.TORCH, count: 10 };
+  private makeInputSource(index: number, lp: LocalPlayer): InputSource {
+    if (index === 0) {
+      return new MouseKeyboardInput(
+        (sx, sy) => ({ x: this.screenToWorldX(sx), y: this.screenToWorldY(sy) }),
+        this.mode !== 'coop'   // single/online keep arrows as P1 aliases
+      );
+    }
+    return new KeyboardInput(() => ({ x: lp.state.x, y: lp.state.y }));
+  }
+
+  /** Per-player Interaction event bundle (closures capture the acting player). */
+  private interactionEvents(lp: LocalPlayer) {
     return {
-      x, y, vx: 0, vy: 0, grounded: false, facing: true,
-      health: 100, maxHealth: 100, level: 1, xp: 0, xpToNextLevel: 100, shards: 0,
-      inventory: inv, equipment: { head: null, body: null, legs: null },
-      selectedSlot: 0,
-      skills: { miningSpeed: 0, miningLuck: 0, strength: 0, defense: 0, agility: 0 },
-      invulnTimer: 0, regenTimer: 0, speedEffect: 0, lightEffect: 0, mana: 50, maxMana: 50, spellIndex: 0, spellCooldown: 0,
-      spawnX: x, spawnY: y,
+      onXp: (a: number) => this.addXp(lp, a),
+      onParticles: (x: number, y: number, c: string) => this.particles.burst(x, y, c),
+      onFloatingText: (x: number, y: number, t: string, c: string, big?: boolean) => this.floatTextAtWorld(x, y, t, c, big),
+      onSparkle: (x: number, y: number) => this.particles.sparks(x, y, '#ffd700', 14),
+      onSound: (s: string) => playSound(s),
+      onInventoryChanged: () => { this.uiRefresh = 1000; },
+      onMobKilled: (m: Mob) => this.onMobKilled(lp, m),
+      onFurnaceOpen: (x: number, y: number) => {
+        // windows are primary-owned; P2 can mine/fight/build but not open UI
+        if (lp === this.primary) this.openFurnace(x, y);
+      },
+      onPlaced: (id: number, x: number, y: number) => this.onPlaced(lp, id, x, y),
+      onGathered: (id: number, n: number) => this.onGathered(lp, id, n),
+      onHoeUsed: (x: number, y: number) => this.hoeUsed(x, y),
+      onSeedPlanted: (x: number, y: number, seed: number) => this.plantSeed(lp, x, y, seed),
+      onCropHarvested: (x: number, y: number) => this.harvestCrop(lp, x, y),
+      onBlockBroken: (x: number, y: number) => { this.net?.send({ t: 'break', x, y }); },
+      onDoorToggled: (x: number, y: number) => { this.net?.send({ t: 'toggleDoor', x, y }); },
     };
   }
 
@@ -215,54 +399,40 @@ export class Game {
 
     window.addEventListener('keydown', (e) => {
       const k = e.key.toLowerCase();
-      this.keys[k] = true;
       if (k === ' ') e.preventDefault();
-      if (this.dead) return;
+      if (!this.audioStarted) { initAudio(); startMusic(); this.audioStarted = true; }
+      if (this.primary.dead) return;
+      const p = this.primary.state;
       switch (k) {
         case 'e': this.ui.toggleWindow('inventory'); break;
         case 'c': this.ui.toggleWindow('crafting'); break;
         case 'k': this.ui.toggleWindow('skills'); break;
         case 'm': this.ui.toggleWindow('map'); break;
         case 'q': this.ui.toggleWindow('quests'); break;
-        case 'r': this.castSpell(); break;
+        case 'r': this.castSpell(this.primary); break;
         case 't':
-          this.player.spellIndex = (this.player.spellIndex + 1) % SPELLS.length;
-          this.ui.toast(`Spell: ${SPELLS[this.player.spellIndex].name}`);
+          p.spellIndex = (p.spellIndex + 1) % SPELLS.length;
+          this.ui.toast(`Spell: ${SPELLS[p.spellIndex].name}`);
           this.uiRefresh = 1000;
           break;
-        case 'f': if (!this.ui.anyWindowOpen()) this.interaction.consume(this.player); break;
+        case 'f': if (!this.ui.anyWindowOpen()) this.primary.interaction.consume(p); break;
         case 'escape':
           if (this.ui.anyWindowOpen()) this.ui.closeWindows();
           else this.ui.showWindow('pause');
           break;
       }
       if (k >= '1' && k <= '9' && !this.ui.anyWindowOpen()) {
-        this.player.selectedSlot = Number(k) - 1;
+        p.selectedSlot = Number(k) - 1;
         this.uiRefresh = 1000;
       }
     });
-    window.addEventListener('keyup', (e) => { this.keys[e.key.toLowerCase()] = false; });
 
-    canvas.addEventListener('mousemove', (e) => {
-      const r = canvas.getBoundingClientRect();
-      this.mouse.x = e.clientX - r.left;
-      this.mouse.y = e.clientY - r.top;
-      this.mouse.inside = true;
-    });
-    canvas.addEventListener('mouseleave', () => { this.mouse.inside = false; this.mouse.left = this.mouse.right = false; });
-    canvas.addEventListener('mousedown', (e) => {
+    canvas.addEventListener('mousedown', () => {
       if (!this.audioStarted) { initAudio(); startMusic(); this.audioStarted = true; }
-      if (e.button === 0) this.mouse.left = true;
-      if (e.button === 2) this.mouse.right = true;
     });
-    window.addEventListener('mouseup', (e) => {
-      if (e.button === 0) this.mouse.left = false;
-      if (e.button === 2) this.mouse.right = false;
-    });
-    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
     canvas.addEventListener('wheel', (e) => {
       e.preventDefault();
-      this.targetZoom = Math.min(2.5, Math.max(0.3, this.targetZoom * (e.deltaY > 0 ? 0.88 : 1.14)));
+      this.userZoom = Math.min(2.5, Math.max(0.3, this.userZoom * (e.deltaY > 0 ? 0.88 : 1.14)));
     }, { passive: false });
   }
 
@@ -296,8 +466,8 @@ export class Game {
     };
     requestAnimationFrame(loop);
     // Watchdog: hidden/background tabs freeze rAF entirely. Drive the sim
-    // from setTimeout at a reduced rate until rAF resumes, so furnaces keep
-    // smelting and time keeps flowing while the tab is in the background.
+    // from setTimeout at a reduced rate until rAF resumes, so time keeps
+    // flowing while the tab is in the background.
     let watchdogFrames = -1;
     const watchdog = () => {
       if (!this.running) return;
@@ -317,174 +487,234 @@ export class Game {
     this.running = false;
   }
 
+  dispose(): void {
+    this.disposed = true;
+    this.stop();
+    this.net?.close();
+  }
+
   // ------------------------------------------------------------------ tick
   private tick(): void {
-    const p = this.player;
-    const paused = this.ui.anyWindowOpen();
+    // hit-stop: the simulation stands still for a few ticks (level-up punch)
+    if (this.hitStopMs > 0) { this.hitStopMs -= TICK_MS; return; }
+    const now = performance.now();
+    const uiOpen = this.ui.anyWindowOpen();
+    // only single player pauses the sim while a menu is open; co-op and
+    // online sessions always run (the window owner just stops receiving input)
+    const paused = this.mode === 'single' && uiOpen;
 
-    if (!paused && !this.dead) {
-      const input: InputState = {
-        left: !!(this.keys['a'] || this.keys['arrowleft']),
-        right: !!(this.keys['d'] || this.keys['arrowright']),
-        jump: !!(this.keys['w'] || this.keys['arrowup'] || this.keys[' ']),
-        shift: !!this.keys['shift'],
-      };
-      updatePlayer(p, this.world, input,
-        () => playSound('jump'),
-        () => playSound('step'));
+    // 1) network: ordered application of queued server messages
+    if (this.mode === 'online') this.applyNetMessages();
 
-      // interaction
-      const wx = this.screenToWorldX(this.mouse.x);
-      const wy = this.screenToWorldY(this.mouse.y);
-      this.interaction.updateTarget(wx, wy);
-      const now = performance.now();
-      void wx; void wy;
-      if (this.mouse.left) this.interaction.leftClick(p, { mobAt: (mx, my) => this.mobs.mobAt(mx, my, 0.35) }, now, TICK_MS);
-      else { this.interaction.miningProgress = 0; this.interaction.miningX = -1; }
-      if (this.mouse.right) this.interaction.rightClick(p, now);
+    // 2) local players: input → physics → interaction → timers
+    for (const lp of this.players) {
+      lp.input.update(TICK_MS);
+      const isPrimary = lp === this.primary;
+      const blocked = (uiOpen && isPrimary) || lp.dead;
+      lp.frame = blocked ? IDLE_FRAME : lp.input.frame();
 
-      this.mobs.update(this.world, p, this.lighting, (dmg, kx, ky) => this.damagePlayer(dmg, kx, ky));
-      this.bossSys.update(this.world, p, (dmg, kx, ky) => this.damagePlayer(dmg, kx, ky));
-      this.npcSys.update(this.world, p);
+      if (!blocked) {
+        updatePlayer(lp.state, this.world, lp.frame.input,
+          () => playSound('jump'),
+          () => playSound('step'));
+        if (this.mode === 'coop') this.leash(lp.state);
 
-      // player attacks a boss (like mob combat, 400 ms cooldown)
-      if (this.mouse.left) {
-        const wxA = this.screenToWorldX(this.mouse.x);
-        const wyA = this.screenToWorldY(this.mouse.y);
-        const boss = this.bossSys.bossAt(wxA, wyA);
-        if (boss && now - this.bossAttackAt > 400) {
-          this.bossAttackAt = now;
-          const item = p.inventory[p.selectedSlot];
-          const damage = (item ? ITEM_DEFS[item.id]?.damage ?? 1 : 1) + p.skills.strength * 2;
-          boss.life -= damage;
-          boss.hurtTimer = 150;
-          this.floatTextAtWorld(boss.x + 1.5, boss.y, `-${damage}`, '#ff5252');
-          this.particles.burst(boss.x + 1.5, boss.y + 1.5, '#ff5252');
-          playSound('hit');
-          if (boss.life <= 0) this.killBoss(boss);
+        // fog of war: reveal around the player whenever their tile changes
+        const rcx = Math.floor(lp.state.x + PLAYER_W / 2);
+        const rcy = Math.floor(lp.state.y + PLAYER_H / 2);
+        if (rcx !== lp.lastRevealX || rcy !== lp.lastRevealY) {
+          lp.lastRevealX = rcx; lp.lastRevealY = rcy;
+          this.world.reveal(rcx, rcy, REVEAL_RADIUS);
         }
+
+        lp.interaction.updateTarget(lp.frame.cursor.x, lp.frame.cursor.y);
+        if (lp.frame.mine) {
+          lp.interaction.leftClick(lp.state, { mobAt: (x, y) => mobAt(this.mobs, x, y, 0.35) }, now, TICK_MS);
+        } else {
+          lp.interaction.miningProgress = 0;
+          lp.interaction.miningX = -1;
+        }
+        if (lp.frame.place) lp.interaction.rightClick(lp.state, now);
+        for (const a of lp.input.drainActions()) this.handleAction(lp, a);
+      } else {
+        lp.input.drainActions();   // discard buffered presses while blocked
       }
 
-      // npc interaction: RMB near an npc opens the trade window
-      if (this.mouse.right && now - this.npcInteractAt > 500) {
-        const wxN = this.screenToWorldX(this.mouse.x);
-        const wyN = this.screenToWorldY(this.mouse.y);
-        const npc = this.npcSys.npcNear(wxN, wyN, 2.4);
+      // per-player timers
+      const p = lp.state;
+      if (p.invulnTimer > 0) p.invulnTimer -= TICK_MS;
+      if (p.speedEffect > 0) p.speedEffect -= TICK_MS;
+      if (p.lightEffect > 0) p.lightEffect -= TICK_MS;
+      p.regenTimer += TICK_MS;
+      if (!lp.dead && p.regenTimer > 8000 && p.health < p.maxHealth) {
+        p.health = Math.min(p.maxHealth, p.health + 1);
+        p.regenTimer = 6500;
+        this.uiRefresh = 1000;
+      }
+      // low health: a heartbeat under the blinking HP bar (primary player only)
+      if (lp === this.primary) {
+        if (!lp.dead && p.health > 0 && p.health / p.maxHealth < 0.25) {
+          this.lowHpBeep -= TICK_MS;
+          if (this.lowHpBeep <= 0) { this.lowHpBeep = 900; playSound('heartbeat'); }
+        } else {
+          this.lowHpBeep = 0;
+        }
+      }
+      if (p.mana < p.maxMana) p.mana = Math.min(p.maxMana, p.mana + 0.1);
+      if (p.spellCooldown > 0) p.spellCooldown -= TICK_MS;
+
+      this.updateFishing(lp);
+
+      // co-op auto-respawn
+      if (lp.dead && this.mode === 'coop') {
+        lp.deadTicks++;
+        if (lp.deadTicks >= COOP_RESPAWN_TICKS) this.respawnPlayer(lp);
+      }
+    }
+
+    // 3) primary cursor extras: boss attack + NPC trade (mouse-driven)
+    const pr = this.primary;
+    if (!uiOpen && !pr.dead) {
+      const wx = pr.frame.cursor.x, wy = pr.frame.cursor.y;
+      if (pr.frame.mine) {
+        const boss = bossAt(this.bosses, wx, wy);
+        if (boss && now - this.bossAttackAt > 400) {
+          this.bossAttackAt = now;
+          this.attackBoss(pr, boss);
+        }
+      }
+      if (pr.frame.place && now - this.npcInteractAt > 500) {
+        const npc = npcNear(this.npcs, wx, wy, 2.4);
         if (npc) {
           this.npcInteractAt = now;
-          this.tradeNpcIndex = this.npcSys.npcs.indexOf(npc);
-          this.mouse.right = false;
+          this.tradeNpcIndex = this.npcs.indexOf(npc);
           this.ui.showWindow('trade');
           playSound('build');
         }
       }
-    } else if (!this.dead) {
-      // still allow mobs to idle-animate but without damaging a menu-user
-      this.mobs.update(this.world, p, this.lighting, () => undefined);
     }
 
-    // world clock
-    this.world.time += TIME_PER_TICK;
-    if (this.world.time >= DAY_LENGTH) this.world.time = 0;
+    // 4) authoritative tick: local sim or mirror lerp + state broadcast
+    if (this.mode === 'online') {
+      this.lerpNetEntities();
+      const p = pr.state;
+      this.net!.sendState({
+        x: p.x, y: p.y, vx: p.vx, vy: p.vy,
+        facing: p.facing, grounded: p.grounded,
+        hp: p.health, maxHp: p.maxHealth, level: p.level,
+        heldId: p.inventory[p.selectedSlot]?.id ?? 0,
+        dead: pr.dead,
+      }, now);
+    } else {
+      this.sim!.tick(paused);
+    }
 
-    // mana + spell cooldown
-    if (p.mana < p.maxMana) p.mana = Math.min(p.maxMana, p.mana + 0.1);
-    if (p.spellCooldown > 0) p.spellCooldown -= TICK_MS;
-    this.uiRefresh = this.uiRefresh; // no-op keep
-
-    // fishing
-    this.updateFishing();
-
-    // projectiles
+    // 5) projectiles (locally simulated; damage reported to the server)
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
-      const pr = this.projectiles[i];
-      pr.x += pr.vx; pr.y += pr.vy;
-      pr.life--;
-      const tile = this.world.get(Math.floor(pr.x), Math.floor(pr.y));
-      const hitMob = this.mobs.mobAt(pr.x, pr.y, 0.6);
-      const hitBoss = this.bossSys.bossAt(pr.x, pr.y);
+      const pj = this.projectiles[i];
+      pj.x += pj.vx; pj.y += pj.vy;
+      pj.life--;
+      const tile = this.world.get(Math.floor(pj.x), Math.floor(pj.y));
+      const hitMob = mobAt(this.mobs, pj.x, pj.y, 0.6);
+      const hitBoss = bossAt(this.bosses, pj.x, pj.y);
       if (hitMob && hitMob.hp > 0) {
-        hitMob.hp -= 25; hitMob.hurtTimer = 150;
-        this.floatTextAtWorld(hitMob.x, hitMob.y, '-25', '#ff9800');
-        this.particles.burst(pr.x, pr.y, '#ff9800');
-        pr.life = 0;
-        if (hitMob.hp <= 0) this.onMobKilled(hitMob);
+        hitMob.hp -= pj.dmg; hitMob.hurtTimer = 150;
+        this.floatTextAtWorld(hitMob.x, hitMob.y, `-${pj.dmg}`, '#ff9800');
+        this.particles.burst(pj.x, pj.y, '#ff9800');
+        pj.life = 0;
+        this.net?.send({ t: 'attack', mobId: hitMob.id, dmg: pj.dmg });
+        if (hitMob.hp <= 0) this.onMobKilled(pj.owner, hitMob);
       } else if (hitBoss) {
-        hitBoss.life -= 25; hitBoss.hurtTimer = 150;
-        this.floatTextAtWorld(hitBoss.x + 1.5, hitBoss.y, '-25', '#ff9800');
-        this.particles.burst(pr.x, pr.y, '#ff9800');
-        pr.life = 0;
-        if (hitBoss.life <= 0) this.killBoss(hitBoss);
-      } else if (isSolid(tile) || pr.life <= 0) {
-        if (isSolid(tile)) this.particles.burst(pr.x - pr.vx, pr.y - pr.vy, '#ff9800');
-        pr.life = 0;
+        hitBoss.life -= pj.dmg; hitBoss.hurtTimer = 150;
+        this.floatTextAtWorld(hitBoss.x + (BOSS_STATS[hitBoss.type].size ?? 3) / 2, hitBoss.y, `-${pj.dmg}`, '#ff9800');
+        this.particles.burst(pj.x, pj.y, '#ff9800');
+        pj.life = 0;
+        this.net?.send({ t: 'attackBoss', bossId: hitBoss.id, dmg: pj.dmg });
+        if (hitBoss.life <= 0) this.killBoss(pj.owner, hitBoss);
+      } else if (isSolid(tile) || pj.life <= 0) {
+        if (isSolid(tile)) this.particles.burst(pj.x - pj.vx, pj.y - pj.vy, '#ff9800');
+        pj.life = 0;
       }
-      if (pr.life <= 0) this.projectiles.splice(i, 1);
+      if (pj.life <= 0) this.projectiles.splice(i, 1);
     }
 
-    // crop growth
-    for (const c of this.crops) {
-      if (c.stage < 3) {
-        c.timer++;
-        if (c.timer >= CROP_DEFS[c.type].growTicks) { c.timer = 0; c.stage++; }
-      }
-    }
-
-    // biome tracking (surface walks)
+    // 6) biome tracking (client-side progression, primary player)
+    const p = pr.state;
     if (this.frameCount % 60 === 0 && p.y < this.world.h * 0.15 + 20) {
       const biome = this.biomeAt(p.x);
       if (biome && !this.stats.biomes.includes(biome)) {
         this.stats.biomes.push(biome);
         this.ui.toast(`Discovered: ${biome}`, 'gold');
-        this.checkAchievements();
+        this.checkAchievements(pr);
       }
     }
 
-    // player timers
-    if (p.invulnTimer > 0) p.invulnTimer -= TICK_MS;
-    if (p.speedEffect > 0) p.speedEffect -= TICK_MS;
-    if (p.lightEffect > 0) p.lightEffect -= TICK_MS;
-    p.regenTimer += TICK_MS;
-    if (!this.dead && p.regenTimer > 8000 && p.health < p.maxHealth) {
-      p.health = Math.min(p.maxHealth, p.health + 1);
-      p.regenTimer = 6500;
-      this.uiRefresh = 1000;
-    }
+    // 7) fog of war grows on the minimap/fullscreen map via world.onReveal
+    // (incremental updateTile — no periodic full rebuild, it hitched in tests)
 
     this.particles.update();
+    this.frameCount++;
+  }
 
-    // furnaces
-    for (const [, f] of this.furnaces) {
-      tickFurnaceLocal(f);
-    }
+  /** Keep both co-op players on the shared screen (Terraria-style leash). */
+  private leash(p: PlayerState): void {
+    const margin = 3;
+    const wl = this.camLeft + margin, wr = this.camRight - margin;
+    const wt = -this.camTop + margin, wb = -this.camBottom - margin;
+    if (p.x < wl) p.x = wl;
+    if (p.x > wr - PLAYER_W) p.x = wr - PLAYER_W;
+    if (p.y < wt) p.y = wt;
+    if (p.y > wb - PLAYER_H) p.y = wb - PLAYER_H;
+  }
 
-    // nature: saplings grow into trees
-    if (!paused && this.frameCount % 3 === 0) {
-      for (let i = 0; i < 15; i++) {
-        const x = Math.floor(this.natureRng() * this.world.w);
-        const y = Math.floor(this.natureRng() * this.world.h);
-        if (this.world.get(x, y) === B.SAPLING && this.natureRng() > 0.95 && this.world.get(x, y - 1) === B.AIR) {
-          placeTree(this.world, x, y, this.natureRng() > 0.5 ? 'oak' : 'pine', this.natureRng);
-          this.world.computeAllColumns();
-          this.lighting.computeInitial();
-          this.world.markRectDirty(x - 6, y - 20, x + 6, y + 1);
-        }
+  private handleAction(lp: LocalPlayer, a: InputAction): void {
+    switch (a.type) {
+      case 'selectSlot':
+        lp.state.selectedSlot = a.slot;
+        this.uiRefresh = 1000;
+        break;
+      case 'consume':
+        lp.interaction.consume(lp.state);
+        break;
+      case 'cast':
+        this.castSpell(lp);
+        break;
+      case 'cycleSpell': {
+        lp.state.spellIndex = (lp.state.spellIndex + 1) % SPELLS.length;
+        if (lp === this.primary) this.ui.toast(`Spell: ${SPELLS[lp.state.spellIndex].name}`);
+        this.uiRefresh = 1000;
+        break;
       }
     }
-
-    this.frameCount++;
   }
 
   // ------------------------------------------------------------------ render
   private render(dtMs: number): void {
-    const p = this.player;
-
-    // zoom smoothing + camera follow
-    this.zoom += (this.targetZoom - this.zoom) * Math.min(1, dtMs / 120);
-    this.camX += (p.x + PLAYER_W / 2 - this.camX) * Math.min(1, dtMs / 200);
-    this.camY += (p.y + PLAYER_H / 2 - this.camY) * Math.min(1, dtMs / 200);
-
+    const p = this.primary.state;
     const aspect = Math.max(1, window.innerWidth) / Math.max(1, window.innerHeight);
+
+    // zoom smoothing + camera follow (shared-screen fit in co-op)
+    const nowMs = performance.now();
+    let targetZoom = this.userZoom;
+    if (nowMs < this.zoomPulseUntil) targetZoom *= 1 + 0.035 * (1 - (this.zoomPulseUntil - nowMs) / ZOOM_PULSE_MS);
+    let camTargetX = p.x + PLAYER_W / 2;
+    let camTargetY = p.y + PLAYER_H / 2;
+    if (this.mode === 'coop' && this.players.length > 1) {
+      const a = this.players[0].state;
+      const b = this.players[1].state;
+      const ax = a.x + PLAYER_W / 2, ay = a.y + PLAYER_H / 2;
+      const bx = b.x + PLAYER_W / 2, by = b.y + PLAYER_H / 2;
+      camTargetX = (ax + bx) / 2;
+      camTargetY = (ay + by) / 2;
+      const spanX = Math.abs(ax - bx) + 26;
+      const spanY = Math.abs(ay - by) + 20;
+      const fit = Math.min((BASE_VIEW_H * aspect) / spanX, BASE_VIEW_H / spanY);
+      targetZoom = Math.max(COOP_MIN_ZOOM, Math.min(this.userZoom, fit));
+    }
+    this.zoom += (targetZoom - this.zoom) * Math.min(1, dtMs / 120);
+    this.camX += (camTargetX - this.camX) * Math.min(1, dtMs / 200);
+    this.camY += (camTargetY - this.camY) * Math.min(1, dtMs / 200);
+
     const viewH = BASE_VIEW_H / this.zoom;
     const viewW = viewH * aspect;
 
@@ -496,31 +726,37 @@ export class Game {
 
     // camera (flip y: world y grows down)
     const halfH = viewH / 2, halfW = viewW / 2;
-    const cx = Math.max(halfW, Math.min(this.world.w - halfW, this.camX));
-    const cy = Math.max(-6 + halfH, Math.min(this.world.h - halfH, this.camY));
+    const shake = this.shakeOffset(nowMs);
+    const cx = Math.max(halfW, Math.min(this.world.w - halfW, this.camX)) + shake;
+    const cy = Math.max(-6 + halfH, Math.min(this.world.h - halfH, this.camY)) + shake * 0.6;
     this.camera.left = cx - halfW;
     this.camera.right = cx + halfW;
     this.camera.top = -(cy - halfH);
     this.camera.bottom = -(cy + halfH);
     this.camera.updateProjectionMatrix();
+    this.camLeft = this.camera.left;
+    this.camRight = this.camera.right;
+    this.camTop = this.camera.top;
+    this.camBottom = this.camera.bottom;
 
     // sprites
     const white = this.atlas.uvFor(-1, 0);
     this.batch.begin();
 
-    // selection & mining feedback
-    if (this.interaction.inRange(p, this.interaction.targetX, this.interaction.targetY)) {
-      const tb = this.interaction.targetBlock;
+    // selection & mining feedback (primary)
+    const inter = this.primary.interaction;
+    if (!this.primary.dead && inter.inRange(p, inter.targetX, inter.targetY)) {
+      const tb = inter.targetBlock;
       if (tb > 0 && tb !== B.BEDROCK) {
-        this.batch.push(this.interaction.targetX, this.interaction.targetY, 1, 1,
+        this.batch.push(inter.targetX, inter.targetY, 1, 1,
           white[0], white[1], white[2], white[3], 1, 1, 1, 0.22);
-        if (this.interaction.miningProgress > 0) {
+        if (inter.miningProgress > 0) {
           const tool = p.inventory[p.selectedSlot];
           const toolPower = tool ? ITEM_DEFS[tool.id]?.toolPower ?? 0 : 0;
           const delay = Math.max(100, BASE_MINING_DELAY - p.skills.miningSpeed * 50 - toolPower * 2);
-          const prog = Math.min(1, this.interaction.miningProgress / delay);
+          const prog = Math.min(1, inter.miningProgress / delay);
           // crack pattern: dark speckles that multiply with progress
-          const tx = this.interaction.targetX, ty = this.interaction.targetY;
+          const tx = inter.targetX, ty = inter.targetY;
           const seed = ((tx * 73856093) ^ (ty * 19349663)) >>> 0;
           const cracks = Math.ceil(prog * 7);
           for (let i = 0; i < cracks; i++) {
@@ -533,50 +769,29 @@ export class Game {
       }
     }
 
-    // mobs + npcs + bosses + crops
+    // mobs + npcs + bosses + crops (entities in unexplored fog stay hidden)
     const vx0 = cx - halfW - 4, vx1 = cx + halfW + 4;
     const vy0 = cy - halfH - 4, vy1 = cy + halfH + 4;
-    this.mobs.render(this.batch, this.lighting, this.atlas, df, vx0, vy0, vx1, vy1);
-    this.npcSys.render(this.batch, this.lighting, this.atlas, df, vx0, vy0, vx1, vy1);
-    this.bossSys.render(this.batch, this.lighting, this.atlas, df, vx0, vy0, vx1, vy1);
-    for (const c of this.crops) {
-      if (c.x + 1 < vx0 || c.x > vx1 || c.y + 1 < vy0 || c.y > vy1) continue;
-      const [u0, v0, u1, v1] = this.atlas.cropUV(c.type, c.stage);
-      const sky = this.lighting.skyAt(c.x, c.y), blk = this.lighting.blockAt(c.x, c.y);
-      const [r, g, b2] = lightTint(sky, blk, df);
-      this.batch.push(c.x, c.y, 1, 1, u0, v0, u1, v1, r, g, b2, 1);
+    const seen = (x: number, y: number) => this.world.isExplored(x, y);
+    renderMobs(this.batch, this.mobs, this.lighting, this.atlas, df, vx0, vy0, vx1, vy1, seen);
+    renderNpcs(this.batch, this.npcs, this.lighting, this.atlas, df, vx0, vy0, vx1, vy1, seen);
+    renderBosses(this.batch, this.bosses, this.lighting, this.atlas, df, vx0, vy0, vx1, vy1, seen);
+    renderCrops(this.batch, this.crops, this.lighting, this.atlas, df, vx0, vy0, vx1, vy1);
+    for (const pj of this.projectiles) {
+      this.batch.push(pj.x - 0.2, pj.y - 0.2, 0.4, 0.4, white[0], white[1], white[2], white[3], 1, 0.55, 0.1, 0.95);
+      this.batch.push(pj.x - 0.35, pj.y - 0.35, 0.7, 0.7, white[0], white[1], white[2], white[3], 1, 0.4, 0.05, 0.25);
     }
-    for (const pr of this.projectiles) {
-      this.batch.push(pr.x - 0.2, pr.y - 0.2, 0.4, 0.4, white[0], white[1], white[2], white[3], 1, 0.55, 0.1, 0.95);
-      this.batch.push(pr.x - 0.35, pr.y - 0.35, 0.7, 0.7, white[0], white[1], white[2], white[3], 1, 0.4, 0.05, 0.25);
+    // skeleton bones (server/local sim projectiles)
+    const boneUv = this.atlas.uvFor(B.BONE, 0);
+    for (const bp of this.view!.mobProjs) {
+      this.batch.push(bp.x - 0.16, bp.y - 0.16, 0.32, 0.32, boneUv[0], boneUv[1], boneUv[2], boneUv[3], 1, 1, 1, 1);
     }
 
-    // player
-    if (!this.dead) {
-      const cxT = Math.floor(p.x + PLAYER_W / 2), cyT = Math.floor(p.y + PLAYER_H / 2);
-      const sky = this.lighting.skyAt(cxT, cyT);
-      const blk = Math.max(this.lighting.blockAt(cxT, cyT), p.lightEffect > 0 ? 0.9 : 0);
-      let [r, g, b] = lightTint(sky, blk, df);
-      if (p.invulnTimer > 0 && Math.floor(performance.now() / 100) % 2 === 0) { r = 1.4; g = 0.5; b = 0.5; }
-      const moving = Math.abs(p.vx) > 0.05 && p.grounded;
-      const pframe = moving ? 1 + (Math.floor(performance.now() / 140) % 2) : 0;
-      const uv = this.atlas.playerUVs[pframe];
-      const bob = Math.abs(p.vx) > 0.05 && p.grounded ? Math.sin(performance.now() / 90) * 0.06 : 0;
-      this.batch.push(p.x - 0.0, p.y + bob, PLAYER_W, PLAYER_H, uv[0], uv[1], uv[2], uv[3], r, g, b, 1, !p.facing);
-      // held item in hand
-      const heldItem = p.inventory[p.selectedSlot];
-      if (heldItem) {
-        const [hu0, hv0, hu1, hv1] = this.atlas.uvFor(heldItem.id, 0);
-        const hx = p.facing ? p.x + 1.05 : p.x - 0.75;
-        const hy = p.y + 1.3 + (this.mouse.left ? Math.sin(performance.now() / 70) * 0.15 : 0);
-        this.batch.push(hx, hy, 0.7, 0.7, hu0, hv0, hu1, hv1, r, g, b, 1);
-      }
-      // glow when light potion active
-      if (p.lightEffect > 0) {
-        this.batch.push(p.x - 1.2, p.y - 0.7, PLAYER_W + 2.4, PLAYER_H + 1.4,
-          white[0], white[1], white[2], white[3], 1, 0.95, 0.7, 0.12);
-      }
+    // players: local + remote share the quad code
+    for (const lp of this.players) {
+      if (!lp.dead) this.drawLocalPlayer(lp, df);
     }
+    for (const rp of this.remotePlayers.values()) this.drawRemotePlayer(rp, df);
 
     this.particles.render(this.batch, white);
     this.batch.flush();
@@ -592,6 +807,9 @@ export class Game {
       this.fpsTime = 0;
     }
 
+    // floating labels (P2 + remote players) follow every frame
+    this.updateLabels();
+
     // UI refresh (throttled)
     this.uiRefresh += dtMs;
     this.mapRefresh += dtMs;
@@ -602,15 +820,247 @@ export class Game {
       const mm = totalMin % 60;
       const timeStr = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
       this.ui.refreshPlayer(p, this.fps, timeStr);
+      this.ui.refreshPlayer2(this.mode === 'coop' && this.players[1] ? this.players[1].state : null);
       this.ui.drawMinimap(this.minimap, p.x + PLAYER_W / 2, p.y + PLAYER_H / 2, viewW);
     }
   }
 
-  private frames = 0;
+  private drawLocalPlayer(lp: LocalPlayer, df: number): void {
+    const p = lp.state;
+    const cxT = Math.floor(p.x + PLAYER_W / 2), cyT = Math.floor(p.y + PLAYER_H / 2);
+    const sky = this.lighting.skyAt(cxT, cyT);
+    const blk = Math.max(this.lighting.blockAt(cxT, cyT), p.lightEffect > 0 ? 0.9 : 0);
+    let [r, g, b] = lightTint(sky, blk, df);
+    if (p.invulnTimer > 0 && Math.floor(performance.now() / 100) % 2 === 0) { r = 1.4; g = 0.5; b = 0.5; }
+    const moving = Math.abs(p.vx) > 0.05 && p.grounded;
+    const pframe = moving ? 1 + (Math.floor(performance.now() / 140) % 2) : 0;
+    const uv = this.atlas.playerUVs[pframe];
+    const bob = moving ? Math.sin(performance.now() / 90) * 0.06 : 0;
+    this.batch.push(p.x, p.y + bob, PLAYER_W, PLAYER_H, uv[0], uv[1], uv[2], uv[3], r, g, b, 1, !p.facing);
+    // held item in hand
+    const heldItem = p.inventory[p.selectedSlot];
+    if (heldItem) {
+      const [hu0, hv0, hu1, hv1] = this.atlas.uvFor(heldItem.id, 0);
+      const hx = p.facing ? p.x + 1.05 : p.x - 0.75;
+      const hy = p.y + 1.3 + (lp.frame.mine ? Math.sin(performance.now() / 70) * 0.15 : 0);
+      this.batch.push(hx, hy, 0.7, 0.7, hu0, hv0, hu1, hv1, r, g, b, 1);
+    }
+    // glow when light potion active
+    if (p.lightEffect > 0) {
+      const w = this.atlas.uvFor(-1, 0);
+      this.batch.push(p.x - 1.2, p.y - 0.7, PLAYER_W + 2.4, PLAYER_H + 1.4,
+        w[0], w[1], w[2], w[3], 1, 0.95, 0.7, 0.12);
+    }
+  }
+
+  private drawRemotePlayer(rp: RemotePlayerClient, df: number): void {
+    const s = rp.s;
+    if (s.dead) return;   // the nameplate shows the skull instead
+    const cxT = Math.floor(rp.rx + PLAYER_W / 2), cyT = Math.floor(rp.ry + PLAYER_H / 2);
+    if (!this.world.isExplored(cxT, cyT)) return;   // hidden inside unexplored fog
+    const sky = this.lighting.skyAt(cxT, cyT);
+    const blk = this.lighting.blockAt(cxT, cyT);
+    const [r, g, b] = lightTint(sky, blk, df);
+    const moving = Math.abs(s.vx) > 0.05 && s.grounded;
+    const pframe = moving ? 1 + (Math.floor(performance.now() / 140) % 2) : 0;
+    const uv = this.atlas.playerUVs[pframe];
+    const bob = moving ? Math.sin(performance.now() / 90) * 0.06 : 0;
+    this.batch.push(rp.rx, rp.ry + bob, PLAYER_W, PLAYER_H, uv[0], uv[1], uv[2], uv[3], r, g, b, 1, !s.facing);
+    if (s.heldId > 0) {
+      const [hu0, hv0, hu1, hv1] = this.atlas.uvFor(s.heldId, 0);
+      const hx = s.facing ? rp.rx + 1.05 : rp.rx - 0.75;
+      this.batch.push(hx, rp.ry + 1.3, 0.7, 0.7, hu0, hv0, hu1, hv1, r, g, b, 1);
+    }
+  }
+
+  /** DOM name/health labels above P2 (co-op) and remote players (online). */
+  private updateLabels(): void {
+    const entries: { id: number; text: string; sub: string; sx: number; sy: number }[] = [];
+    if (this.mode === 'coop' && this.players[1] && !this.players[1].dead) {
+      const p = this.players[1].state;
+      const s = this.worldToScreen(p.x + PLAYER_W / 2, p.y - 1.2);
+      entries.push({ id: -2, text: 'P2', sub: `${Math.ceil(p.health)} / ${p.maxHealth}`, sx: s.sx, sy: s.sy });
+    }
+    if (this.mode === 'online') {
+      for (const rp of this.remotePlayers.values()) {
+        const s = this.worldToScreen(rp.rx + PLAYER_W / 2, rp.ry - 1.2);
+        const sub = rp.s.dead ? '☠' : `LV ${rp.s.level} · ${Math.ceil(Math.max(0, rp.s.hp))} / ${rp.s.maxHp}`;
+        entries.push({ id: rp.id, text: rp.name, sub, sx: s.sx, sy: s.sy });
+      }
+    }
+    this.ui.updatePlayerLabels(entries);
+  }
+
+  // ------------------------------------------------------------------ net (client)
+  private addRemotePlayer(info: RemotePlayerInfo): void {
+    const existing = this.remotePlayers.get(info.id);
+    if (existing) {
+      existing.name = info.name;
+      existing.s = info.s;
+      return;
+    }
+    this.remotePlayers.set(info.id, {
+      id: info.id, name: info.name, s: info.s,
+      rx: info.s.x, ry: info.s.y,
+    });
+  }
+
+  /** Apply all queued server messages (called at the top of every tick). */
+  private applyNetMessages(): void {
+    const msgs = this.net!.drain();
+    for (const m of msgs) {
+      switch (m.t) {
+        case 'joined':
+          this.addRemotePlayer(m.player);
+          this.ui.toast(`${m.player.name} ist beigetreten`, 'gold');
+          break;
+        case 'left': {
+          const rp = this.remotePlayers.get(m.playerId);
+          if (rp) this.ui.toast(`${rp.name} hat das Spiel verlassen`);
+          this.remotePlayers.delete(m.playerId);
+          break;
+        }
+        case 'pState': {
+          let rp = this.remotePlayers.get(m.playerId);
+          if (rp) rp.s = m.s;
+          else this.addRemotePlayer({ id: m.playerId, name: `Spieler ${m.playerId}`, s: m.s });
+          break;
+        }
+        case 'snapshot':
+          this.applySnapshot(m);
+          break;
+        case 'tilesDiff':
+          for (const e of m.tiles) {
+            this.netWorld?.set(e.x, e.y, e.t);
+            this.netLighting?.relight(e.x, e.y);
+          }
+          break;
+        case 'mobDied': {
+          // visual cleanup for everyone
+          const i = this.netMobs.findIndex(mm => mm.id === m.mobId);
+          if (i >= 0) { this.netMobs.splice(i, 1); this.mobLerp.delete(m.mobId); }
+          this.particles.burst(m.x, m.y, '#ff5252', 8, 0.35);
+          if (m.killerId === this.myId) this.grantMobRewards(this.primary, m.type, m.x, m.y);
+          break;
+        }
+        case 'bossDied': {
+          const i = this.netBosses.findIndex(bb => bb.id === m.bossId);
+          if (i >= 0) { this.netBosses.splice(i, 1); this.bossLerp.delete(m.bossId); }
+          this.particles.burst(m.x + 1.5, m.y + 1.5, '#ffd700', 30, 0.6);
+          playSound('levelup');
+          this.ui.toast(`${BOSS_STATS[m.type].name} defeated!`, 'gold');
+          if (m.killerId === this.myId) this.grantBossRewards(this.primary, m.type, m.x, m.y);
+          break;
+        }
+        case 'bossSpawn':
+          break;   // the boss shows up in the next snapshot: the HUD announces it
+        case 'playerHurt':
+          this.damagePlayer(this.primary, m.dmg, m.kx, m.ky);
+          break;
+        case 'harvestResult': {
+          if (!m.ok) break;
+          const def = CROP_DEFS[m.cropType];
+          if (!def) break;
+          const p = this.primary.state;
+          addItemSafe(p.inventory, def.item, m.itemN);
+          addItemSafe(p.inventory, def.seeds, m.seedsN);
+          this.floatTextAtWorld(m.x + 0.5, m.y, `+${m.itemN} ${def.name}`, '#ffd700');
+          this.onGathered(this.primary, def.item, m.itemN);
+          this.uiRefresh = 1000;
+          break;
+        }
+      }
+    }
+  }
+
+  /** Replace the mob/boss/crop/furnace mirrors from a periodic snapshot. */
+  private applySnapshot(m: Extract<ServerMsg, { t: 'snapshot' }>): void {
+    this.netWorld!.time = m.time;
+
+    // skeleton bones: replace in place so the WorldView reference stays valid
+    this.netProjs.length = 0;
+    for (const p of m.projs) {
+      this.netProjs.push({ id: p.id, x: p.x, y: p.y, vx: p.vx, vy: p.vy });
+    }
+
+    // mobs (in-place array maintenance so the WorldView reference stays valid)
+    const seenM = new Set<number>();
+    for (const s of m.mobs) {
+      seenM.add(s.id);
+      let mm: Mob | undefined = this.netMobs.find(x => x.id === s.id);
+      if (!mm) {
+        const st = MOB_STATS[s.type];
+        mm = {
+          id: s.id, x: s.x, y: s.y, vx: 0, vy: 0, w: st.w, h: st.h,
+          type: s.type, hp: s.hp, facing: s.facing, hurtTimer: s.hurtTimer,
+          attackCd: 0, fuse: 0,
+        };
+        this.netMobs.push(mm);
+      } else {
+        mm.hp = s.hp;
+        mm.facing = s.facing;
+        mm.hurtTimer = s.hurtTimer;
+      }
+      this.mobLerp.set(s.id, { x: s.x, y: s.y });
+    }
+    for (let i = this.netMobs.length - 1; i >= 0; i--) {
+      if (!seenM.has(this.netMobs[i].id)) {
+        this.mobLerp.delete(this.netMobs[i].id);
+        this.netMobs.splice(i, 1);
+      }
+    }
+
+    // bosses
+    const seenB = new Set<number>();
+    for (const s of m.bosses) {
+      seenB.add(s.id);
+      let bb: Boss | undefined = this.netBosses.find(x => x.id === s.id);
+      if (!bb) {
+        bb = {
+          id: s.id, x: s.x, y: s.y, vx: s.vx, vy: 0, type: s.type,
+          life: s.life, maxLife: s.maxLife, cooldown: 60, phase: s.phase,
+          hurtTimer: s.hurtTimer, touchCd: 0,
+        };
+        this.netBosses.push(bb);
+      } else {
+        bb.x = s.x; bb.y = s.y; bb.vx = s.vx;
+        bb.life = s.life; bb.maxLife = s.maxLife;
+        bb.phase = s.phase; bb.hurtTimer = s.hurtTimer;
+      }
+      // bosses are chunky; snap instead of lerping
+      this.bossLerp.set(s.id, { x: s.x, y: s.y });
+    }
+    for (let i = this.netBosses.length - 1; i >= 0; i--) {
+      if (!seenB.has(this.netBosses[i].id)) {
+        this.bossLerp.delete(this.netBosses[i].id);
+        this.netBosses.splice(i, 1);
+      }
+    }
+
+    // crops + furnaces: full replace (content only; arrays/maps keep identity)
+    this.netCrops.length = 0;
+    this.netCrops.push(...m.crops);
+    this.netFurnaces.clear();
+    for (const [k, f] of Object.entries(m.furnaces || {})) this.netFurnaces.set(k, f);
+  }
+
+  /** Exponential lerp of mirrored entities toward their last reported positions. */
+  private lerpNetEntities(): void {
+    for (const m of this.netMobs) {
+      const t = this.mobLerp.get(m.id);
+      if (t) { m.x += (t.x - m.x) * 0.35; m.y += (t.y - m.y) * 0.35; }
+    }
+    for (const b of this.netBosses) {
+      const t = this.bossLerp.get(b.id);
+      if (t) { b.x += (t.x - b.x) * 0.5; b.y += (t.y - b.y) * 0.5; }
+    }
+    for (const rp of this.remotePlayers.values()) {
+      rp.rx += (rp.s.x - rp.rx) * 0.35;
+      rp.ry += (rp.s.y - rp.ry) * 0.35;
+    }
+  }
 
   // ------------------------------------------------- content: quests & achievements
-  private tradeNpcIndex = 0;
-
   private activeQuests(): { def: QuestDef; progress: number; done: boolean }[] {
     const out: { def: QuestDef; progress: number; done: boolean }[] = [];
     for (const def of TUTORIAL_QUESTS) {
@@ -630,7 +1080,7 @@ export class Game {
     return { quests, achievements, stats: this.stats };
   }
 
-  private progressQuest(type: string, targetId: number | string | undefined, n: number): void {
+  private progressQuest(lp: LocalPlayer, type: string, targetId: number | string | undefined, n: number): void {
     const all = [...TUTORIAL_QUESTS, ...EXPLORATION_QUESTS, ...BOUNTY_QUESTS];
     for (const def of all) {
       if (def.type !== type) continue;
@@ -645,11 +1095,10 @@ export class Game {
       this.questState.progress[def.id] = pr;
       if (pr >= def.count) {
         this.questState.done.push(def.id);
-        this.addXp(50);
-        this.player.shards += def.shards;
-        if (def.items) for (const it of def.items) addItemSafe(this.player.inventory, it.id, it.count);
-        playSound('levelup');
-        this.ui.toast(`Quest complete: ${def.title} (\u25c6${def.shards})`, 'gold');
+        this.addXp(lp, 50);
+        lp.state.shards += def.shards;
+        if (def.items) for (const it of def.items) addItemSafe(lp.state.inventory, it.id, it.count);
+        this.ui.banner('quest', def.title, this.rewardHtml(def.shards, def.items));
         this.uiRefresh = 1000;
       } else {
         this.uiRefresh = 1000;
@@ -657,8 +1106,8 @@ export class Game {
     }
   }
 
-  private checkAchievements(): void {
-    const p = this.player;
+  private checkAchievements(lp: LocalPlayer): void {
+    const p = lp.state;
     for (const def of ACHIEVEMENTS) {
       if (this.achievements.has(def.id)) continue;
       let ok = false;
@@ -676,50 +1125,103 @@ export class Game {
         this.achievements.add(def.id);
         p.shards += def.shards;
         if (def.items) for (const it of def.items) addItemSafe(p.inventory, it.id, it.count);
-        this.ui.toast(`Achievement: ${def.name} (\u25c6${def.shards})`, 'gold');
-        playSound('levelup');
+        this.ui.banner('achievement', def.name, this.rewardHtml(def.shards, def.items));
         this.uiRefresh = 1000;
       }
     }
   }
 
-  private onGathered(id: number, n: number): void {
+  private onGathered(lp: LocalPlayer, id: number, n: number): void {
     this.stats.gathered[id] = (this.stats.gathered[id] ?? 0) + n;
-    this.progressQuest('gather', id, n);
-    this.checkAchievements();
+    this.progressQuest(lp, 'gather', id, n);
+    this.checkAchievements(lp);
   }
 
-  private onPlaced(blockId: number, tx: number, ty: number): void {
+  private onPlaced(lp: LocalPlayer, blockId: number, tx: number, ty: number): void {
     this.stats.built++;
-    this.progressQuest('build', blockId, 1);
-    this.checkAchievements();
-    // boss summoning (original behavior)
-    if (this.bossSys.bosses.length === 0) {
-      if (blockId === B.CRYSTAL && ty > this.world.h * 0.6) {
-        this.bossSys.spawn('cave_guardian', tx, ty - 1);
-        this.ui.toast('BOSS: Cave Guardian has awakened!', 'red');
-        playSound('death');
-      } else if (blockId === B.GLOW_TULIP && ty < this.world.h * 0.3) {
-        this.bossSys.spawn('forest_king', tx, ty - 1);
-        this.ui.toast('BOSS: The Forest King has awakened!', 'red');
-        playSound('death');
-      }
+    this.progressQuest(lp, 'build', blockId, 1);
+    this.checkAchievements(lp);
+    if (this.net) {
+      // the server validates the placement, applies it and handles boss summoning
+      this.net.send({ t: 'place', x: tx, y: ty, blockId });
+    } else {
+      // local boss summoning (original behavior)
+      this.sim!.checkBossSummon(blockId, tx, ty);
     }
   }
 
-  private killBoss(boss: Boss): void {
-    this.bossSys.remove(boss);
-    const stats = BOSS_STATS[boss.type];
-    this.addXp(500);
+  private grantBossRewards(lp: LocalPlayer, type: BossType, x: number, y: number): void {
+    const stats = BOSS_STATS[type];
+    this.addXp(lp, stats.xp);
     for (const l of stats.loot) {
-      addItemSafe(this.player.inventory, l.id, l.count);
-      this.floatTextAtWorld(boss.x + 1.5, boss.y, `+${l.count} ${itemName(l.id)}`, '#ffd700');
+      addItemSafe(lp.state.inventory, l.id, l.count);
+      this.floatTextAtWorld(x + 1.5, y, `+${l.count} ${itemName(l.id)}`, '#ffd700');
     }
     this.stats.bossesKilled++;
-    this.progressQuest('boss', undefined, 1);
-    this.checkAchievements();
-    this.ui.toast(`${stats.name} defeated!`, 'gold');
-    this.particles.burst(boss.x + 1.5, boss.y + 1.5, '#ffd700', 30, 0.6);
+    this.progressQuest(lp, 'boss', undefined, 1);
+    this.checkAchievements(lp);
+    this.uiRefresh = 1000;
+  }
+
+  private killBoss(lp: LocalPlayer, boss: Boss): void {
+    if (this.net) {
+      // prediction only removes it visually; the server decides attribution
+      // and sends bossDied → grantBossRewards exactly once
+      const i = this.netBosses.indexOf(boss);
+      if (i >= 0) { this.netBosses.splice(i, 1); this.bossLerp.delete(boss.id); }
+      return;
+    }
+    this.sim!.removeBoss(boss);
+    const BS = BOSS_STATS[boss.type].size ?? 3;
+    this.particles.burst(boss.x + BS / 2, boss.y + BS / 2, '#ffd700', 30, 0.6);
+    this.ui.toast(`${BOSS_STATS[boss.type].name} defeated!`, 'gold');
+    this.grantBossRewards(lp, boss.type, boss.x, boss.y);
+  }
+
+  private attackBoss(lp: LocalPlayer, boss: Boss): void {
+    const item = lp.state.inventory[lp.state.selectedSlot];
+    const crit = Math.random() < CRIT_CHANCE;
+    const damage = ((item ? ITEM_DEFS[item.id]?.damage ?? 1 : 1) + lp.state.skills.strength * 2) * (crit ? CRIT_MULT : 1);
+    boss.life -= damage;
+    boss.hurtTimer = 150;
+    this.floatTextAtWorld(boss.x + (BOSS_STATS[boss.type].size ?? 3) / 2, boss.y, crit ? `CRIT -${damage}` : `-${damage}`, '#ff5252', crit);
+    this.particles.burst(boss.x + (BOSS_STATS[boss.type].size ?? 3) / 2, boss.y + (BOSS_STATS[boss.type].size ?? 3) / 2, '#ff5252');
+    playSound(crit ? 'crit' : 'hit');
+    this.net?.send({ t: 'attackBoss', bossId: boss.id, dmg: damage });
+    if (boss.life <= 0) this.killBoss(lp, boss);
+  }
+
+  /** Mob died (local sim or online prediction). Rewards are attributed once. */
+  private onMobKilled(lp: LocalPlayer, mob: Mob): void {
+    if (this.net) {
+      // prediction only removes it visually; the server decides attribution
+      // and sends mobDied → grantMobRewards exactly once
+      const i = this.netMobs.indexOf(mob);
+      if (i >= 0) { this.netMobs.splice(i, 1); this.mobLerp.delete(mob.id); }
+      return;
+    }
+    this.sim!.removeMob(mob);
+    this.particles.burst(mob.x, mob.y, '#ff5252', 8, 0.35);
+    this.grantMobRewards(lp, mob.type, mob.x, mob.y);
+  }
+
+  private grantMobRewards(lp: LocalPlayer, type: MobType, x: number, y: number): void {
+    this.addXp(lp, MOB_STATS[type].xp);
+    this.stats.kills++;
+    this.progressQuest(lp, 'kill', type, 1);
+    this.checkAchievements(lp);
+    const table = LOOT_TABLES[type];
+    if (table) {
+      for (const entry of table) {
+        if (Math.random() < entry.chance) {
+          const amount = Math.floor(entry.min + Math.random() * (entry.max - entry.min + 1));
+          if (amount > 0) {
+            addItemSafe(lp.state.inventory, entry.itemId, amount);
+            this.floatTextAtWorld(x, y, `+${amount} ${itemName(entry.itemId)}`, '#ffd700');
+          }
+        }
+      }
+    }
     this.uiRefresh = 1000;
   }
 
@@ -728,47 +1230,56 @@ export class Game {
     const t = this.world.getSafe(tx, ty);
     if (t !== B.GRASS && t !== B.DIRT) return false;
     this.world.set(tx, ty, B.FARMLAND);
+    this.lighting.relight(tx, ty);
+    this.net?.send({ t: 'till', x: tx, y: ty });
     return true;
   }
 
-  private plantSeed(tx: number, ty: number, seedId: number): boolean {
+  private plantSeed(lp: LocalPlayer, tx: number, ty: number, seedId: number): boolean {
     if (this.world.getSafe(tx, ty) !== B.AIR) return false;
     if (this.world.getSafe(tx, ty + 1) !== B.FARMLAND) return false;
     if (this.crops.some(c => c.x === tx && c.y === ty)) return false;
     const type = seedId === B.WHEAT_SEEDS ? B.WHEAT : seedId === B.CARROT_SEEDS ? B.CARROT : B.POTATO;
     this.crops.push({ x: tx, y: ty, type, stage: 0, timer: 0 });
+    this.net?.send({ t: 'plant', x: tx, y: ty, seedId });
     return true;
   }
 
-  private harvestCrop(tx: number, ty: number): boolean {
+  private harvestCrop(lp: LocalPlayer, tx: number, ty: number): boolean {
     const idx = this.crops.findIndex(c => c.x === tx && c.y === ty);
     if (idx < 0) return false;
     const c = this.crops[idx];
     if (c.stage < 3) return false;
+    this.crops.splice(idx, 1);
+    if (this.net) {
+      // the server rolls the yield and replies with harvestResult
+      this.net.send({ t: 'harvest', x: tx, y: ty });
+      return true;
+    }
     const def = CROP_DEFS[c.type];
     const yieldN = 1 + Math.floor(Math.random() * 2);
-    addItemSafe(this.player.inventory, def.item, yieldN);
-    addItemSafe(this.player.inventory, def.seeds, 1 + Math.floor(Math.random() * 2));
-    this.crops.splice(idx, 1);
+    addItemSafe(lp.state.inventory, def.item, yieldN);
+    addItemSafe(lp.state.inventory, def.seeds, 1 + Math.floor(Math.random() * 2));
     this.floatTextAtWorld(tx + 0.5, ty, `+${yieldN} ${def.name}`, '#ffd700');
-    this.onGathered(def.item, yieldN);
+    this.onGathered(lp, def.item, yieldN);
     return true;
   }
 
   // ------------------------------------------------- fishing
-  private updateFishing(): void {
-    if (this.ui.anyWindowOpen() || this.dead) { this.fishing = null; return; }
-    const p = this.player;
+  private updateFishing(lp: LocalPlayer): void {
+    // a window only interrupts the window owner's fishing (co-op rule)
+    if (lp.dead || (lp === this.primary && this.ui.anyWindowOpen())) { lp.fishing = null; return; }
+    const p = lp.state;
     const rod = p.inventory[p.selectedSlot];
-    const targetWater = this.interaction.targetBlock === B.WATER;
+    const targetWater = lp.interaction.targetBlock === B.WATER;
     const canFish = !!rod && rod.id === B.FISHING_ROD && targetWater;
-    if (canFish && !this.fishing) {
-      this.fishing = { timer: 0, duration: 180 + Math.floor(Math.random() * 120) };
-    } else if (!canFish && this.fishing) {
-      this.fishing = null;
-    } else if (this.fishing) {
-      this.fishing.timer++;
-      if (this.fishing.timer >= this.fishing.duration) {
+    if (canFish && !lp.fishing) {
+      lp.fishing = { timer: 0, duration: 180 + Math.floor(Math.random() * 120) };
+    } else if (!canFish && lp.fishing) {
+      lp.fishing = null;
+    } else if (lp.fishing) {
+      lp.fishing.timer++;
+      if (lp.fishing.timer >= lp.fishing.duration) {
         const roll = Math.random();
         let acc = 0;
         for (const f of FISH_TABLE) {
@@ -776,20 +1287,20 @@ export class Game {
           if (roll <= acc) {
             addItemSafe(p.inventory, f.id, 1);
             this.floatTextAtWorld(p.x + 0.75, p.y - 0.5, `Caught: ${f.name}`, '#7ec8ff');
-            this.onGathered(f.id, 1);
+            this.onGathered(lp, f.id, 1);
             break;
           }
         }
         playSound('craft');
-        this.fishing = null;
+        lp.fishing = null;
       }
     }
   }
 
   // ------------------------------------------------- spells
-  private castSpell(): void {
-    const p = this.player;
-    if (this.dead || this.ui.anyWindowOpen()) return;
+  private castSpell(lp: LocalPlayer): void {
+    const p = lp.state;
+    if (lp.dead || this.ui.anyWindowOpen()) return;
     if (p.spellCooldown > 0) return;
     const spell = SPELLS[p.spellIndex];
     if (p.mana < spell.mana) {
@@ -823,7 +1334,7 @@ export class Game {
       playSound('jump');
     } else {
       const px = p.x + 0.75, py = p.y + 1.4;
-      const tx = this.screenToWorldX(this.mouse.x), ty = this.screenToWorldY(this.mouse.y);
+      const tx = lp.frame.cursor.x, ty = lp.frame.cursor.y;
       const dx = tx - px, dy = ty - py;
       const d = Math.hypot(dx, dy) || 1;
       const speed = 0.55;
@@ -831,6 +1342,8 @@ export class Game {
         x: px, y: py,
         vx: (dx / d) * speed, vy: (dy / d) * speed,
         life: Math.ceil((spell.range ?? 24) / speed),
+        dmg: spell.dmg ?? 25,
+        owner: lp,
       });
       playSound('jump');
     }
@@ -839,57 +1352,30 @@ export class Game {
 
   // ------------------------------------------------- npc trade
   private doTrade(npcIndex: number, tradeIndex: number): void {
-    const npc = this.npcSys.npcs[npcIndex];
+    const npc = this.npcs[npcIndex];
     if (!npc) return;
     const trade = NPC_DEFS[npc.type].trades[tradeIndex];
     if (!trade) return;
-    if (countItemSafe(this.player.inventory, trade.give.id) < trade.give.count) {
+    const inv = this.primary.state.inventory;
+    if (countItemSafe(inv, trade.give.id) < trade.give.count) {
       this.ui.toast('Not enough items', 'red');
       return;
     }
-    removeItemSafe(this.player.inventory, trade.give.id, trade.give.count);
-    addItemSafe(this.player.inventory, trade.receive.id, trade.receive.count);
+    removeItemSafe(inv, trade.give.id, trade.give.count);
+    addItemSafe(inv, trade.receive.id, trade.receive.count);
     playSound('craft');
     this.ui.toast(`Traded for ${itemName(trade.receive.id)}`, 'gold');
     this.uiRefresh = 1000;
   }
 
   private biomeAt(x: number): string | null {
-    const r = x / this.world.w;
-    if (r < 0.08) return 'Desert';
-    if (r < 0.15) return 'Snow';
-    if (r < 0.30) return 'Jungle';
-    if (r < 0.40) return 'Ocean';
-    if (r < 0.90) return 'Forest';
-    if (r < 0.95) return 'Nether';
-    return 'Forest';
+    return biomeAtRatio(x / this.world.w);
   }
 
   // ------------------------------------------------------------------ combat & xp
-  private onMobKilled(mob: Mob): void {
-    this.mobs.remove(mob);
-    this.addXp(XP_KILL_MOB);
-    this.stats.kills++;
-    this.progressQuest('kill', mob.type, 1);
-    this.checkAchievements();
-    const table = LOOT_TABLES[mob.type];
-    if (table) {
-      for (const entry of table) {
-        if (Math.random() < entry.chance) {
-          const amount = Math.floor(entry.min + Math.random() * (entry.max - entry.min + 1));
-          if (amount > 0) {
-            addToInvLocal(this.player.inventory, entry.itemId, amount);
-            this.floatTextAtWorld(mob.x, mob.y, `+${amount} ${itemName(entry.itemId)}`, '#ffd700');
-          }
-        }
-      }
-    }
-    this.uiRefresh = 1000;
-  }
-
-  damagePlayer(raw: number, kx: number, ky: number): void {
-    const p = this.player;
-    if (this.dead || p.invulnTimer > 0) return;
+  damagePlayer(lp: LocalPlayer, raw: number, kx: number, ky: number): void {
+    const p = lp.state;
+    if (lp.dead || p.invulnTimer > 0) return;
     let def = 0;
     for (const k of ['head', 'body', 'legs'] as const) {
       const it = p.equipment[k];
@@ -900,32 +1386,39 @@ export class Game {
     p.health -= dmg;
     p.invulnTimer = 800;
     p.regenTimer = 0;
-    p.vx += kx; p.vy = ky;
+    p.vx += kx; p.vy += ky;
     playSound('hurt');
     this.floatTextAtWorld(p.x + 0.75, p.y - 0.3, `-${dmg}`, '#ff5252');
     this.particles.burst(p.x, p.y + 1, '#ff5252');
+    if (lp === this.primary) this.shake();
     this.uiRefresh = 1000;
     if (p.health <= 0) {
       p.health = 0;
-      this.dead = true;
+      lp.dead = true;
+      lp.deadTicks = 0;
       playSound('death');
-      this.ui.showDeath();
+      if (this.mode === 'coop') {
+        this.ui.toast(lp === this.primary ? 'P1 ist gestorben — Respawn in 3 s' : 'P2 ist gestorben — Respawn in 3 s', 'red');
+      } else {
+        this.ui.showDeath();
+      }
     }
   }
 
-  private respawn(): void {
-    const p = this.player;
+  private respawnPlayer(lp: LocalPlayer): void {
+    const p = lp.state;
     p.health = p.maxHealth;
     p.x = p.spawnX; p.y = p.spawnY;
     p.vx = 0; p.vy = 0;
     p.invulnTimer = 2000;
-    this.dead = false;
-    this.ui.hideDeath();
+    lp.dead = false;
+    lp.deadTicks = 0;
+    if (lp === this.primary) this.ui.hideDeath();
     this.uiRefresh = 1000;
   }
 
-  addXp(amount: number): void {
-    const p = this.player;
+  addXp(lp: LocalPlayer, amount: number): void {
+    const p = lp.state;
     p.xp += amount;
     while (p.xp >= p.xpToNextLevel) {
       p.xp -= p.xpToNextLevel;
@@ -934,17 +1427,62 @@ export class Game {
       p.maxHealth += 10;
       p.health = p.maxHealth;
       p.shards += 3;
-      playSound('levelup');
-      this.ui.toast(`Level ${p.level}! +10 Max HP, +3 shards`, 'gold');
-      this.particles.burst(p.x - 1, p.y, '#ffd700', 24, 0.5);
-      this.checkAchievements();
+      this.levelUp(lp);
+    }
+    // bigger XP gains show as a green number above the player
+    if (amount >= XP_FLOAT_MIN && !lp.dead) {
+      const s = this.worldToScreen(p.x + PLAYER_W / 2, p.y - 0.6);
+      const cx = s.sx < -1000 ? window.innerWidth / 2 : s.sx;
+      const cy = s.sx < -1000 ? window.innerHeight / 2 : s.sy;
+      this.ui.floatText(cx, cy, `+${amount} XP`, '', 'xp');
     }
     this.uiRefresh = 1000;
   }
 
+  /** Level-up: a shard ring, sparks, the sign with its fanfare and a short zoom punch. */
+  private levelUp(lp: LocalPlayer): void {
+    const p = lp.state;
+    this.particles.ring(p.x + PLAYER_W / 2, p.y + PLAYER_H / 2, '#a6c97a', 28, 0.3);
+    this.particles.sparks(p.x + PLAYER_W / 2, p.y + PLAYER_H, '#fffde4', 18);
+    const s = this.worldToScreen(p.x + PLAYER_W / 2, p.y + PLAYER_H / 2);
+    const isPrimary = lp === this.primary;
+    this.ui.banner('level', `${isPrimary ? '' : 'P2 · '}LEVEL ${p.level}`,
+      '<span class="reward"><i class="px-icon px-icon-heart"></i>+10 MAX HP</span><span class="reward"><i class="px-shard"></i>+3</span>');
+    // the bars and the shard counter belong to the primary player
+    if (isPrimary) {
+      this.ui.levelUpFx({
+        sx: s.sx < -1000 ? window.innerWidth / 2 : s.sx,
+        sy: s.sy < -1000 ? window.innerHeight / 2 : s.sy,
+      });
+    }
+    this.hitStopMs = HIT_STOP_MS;
+    this.zoomPulseUntil = performance.now() + ZOOM_PULSE_MS;
+    this.checkAchievements(lp);
+  }
+
+  /** Banner line for a reward: shards and items with their icons. */
+  private rewardHtml(shards: number, items?: { id: number; count: number }[]): string {
+    const parts = [`<span class="reward"><i class="px-shard"></i>+${shards}</span>`];
+    for (const it of items ?? []) {
+      parts.push(`<span class="reward"><img class="px-item" src="${this.atlas.iconURL(it.id)}" alt="">+${it.count} ${itemName(it.id)}</span>`);
+    }
+    return parts.join('');
+  }
+
+  /** Let the camera shake (in world tiles); it alternates every 40 ms for a steppy feel. */
+  shake(mag = 0.14): void {
+    this.shakeMag = mag;
+    this.shakeUntil = performance.now() + SHAKE_MS;
+  }
+
+  private shakeOffset(now: number): number {
+    if (now >= this.shakeUntil) return 0;
+    return this.shakeMag * ((this.shakeUntil - now) / SHAKE_MS) * (Math.floor(now / 40) % 2 === 0 ? 1 : -1);
+  }
+
   // ------------------------------------------------------------------ ui callbacks
   private canCraft(r: (typeof RECIPES)[number]): boolean {
-    const p = this.player;
+    const p = this.primary.state;
     if (r.requiresStation) {
       let found = false;
       const cx = Math.floor(p.x), cy = Math.floor(p.y);
@@ -953,24 +1491,24 @@ export class Game {
           if (this.world.get(x, y) === r.requiresStation) found = true;
       if (!found) return false;
     }
-    return r.ingredients.every(ing => countLocal(p.inventory, ing.id) >= ing.count);
+    return r.ingredients.every(ing => countItemSafe(p.inventory, ing.id) >= ing.count);
   }
 
   private doCraft(r: (typeof RECIPES)[number]): void {
     if (!this.canCraft(r)) return;
-    const p = this.player;
-    for (const ing of r.ingredients) removeLocal(p.inventory, ing.id, ing.count);
-    addToInvLocal(p.inventory, r.result.id, r.result.count);
+    const p = this.primary.state;
+    for (const ing of r.ingredients) removeItemSafe(p.inventory, ing.id, ing.count);
+    addItemSafe(p.inventory, r.result.id, r.result.count);
     this.stats.crafted += r.result.count;
-    this.progressQuest('craft', r.result.id, r.result.count);
-    this.checkAchievements();
+    this.progressQuest(this.primary, 'craft', r.result.id, r.result.count);
+    this.checkAchievements(this.primary);
     playSound('craft');
     this.ui.toast(`Crafted ${itemName(r.result.id)} ×${r.result.count}`);
     this.uiRefresh = 1000;
   }
 
   private buySkill(key: string): void {
-    const p = this.player as any;
+    const p = this.primary.state as any;
     const info = SKILL_INFO[key];
     if (!info) return;
     const level = p.skills[key] ?? 0;
@@ -987,14 +1525,14 @@ export class Game {
 
   /** Inventory slot click: equip armor / move item between backpack and hotbar. */
   private slotClick(index: number): void {
-    const p = this.player;
+    const p = this.primary.state;
     if (index <= -4) {
       // unequip: -1 head, -2 body, -3 legs
       const slot = (['head', 'body', 'legs'] as const)[-1 - index];
       const it = p.equipment[slot];
       if (it) {
         p.equipment[slot] = null;
-        addToInvLocal(p.inventory, it.id, it.count);
+        addItemSafe(p.inventory, it.id, it.count);
       }
     } else {
       const s = p.inventory[index];
@@ -1004,8 +1542,8 @@ export class Game {
         const old = p.equipment[def.armorSlot];
         p.equipment[def.armorSlot] = { id: s.id, count: 1 };
         p.inventory[index] = null;
-        if (s.count > 1) addToInvLocal(p.inventory, s.id, s.count - 1);
-        if (old) addToInvLocal(p.inventory, old.id, old.count);
+        if (s.count > 1) addItemSafe(p.inventory, s.id, s.count - 1);
+        if (old) addItemSafe(p.inventory, old.id, old.count);
         playSound('craft');
       } else if (index >= 9) {
         // move to first free hotbar slot (or swap with selected)
@@ -1029,20 +1567,27 @@ export class Game {
   // ------------------------------------------------------------------ furnace
   private openFurnace(x: number, y: number): void {
     const key = `${x},${y}`;
-    if (!this.furnaces.has(key)) this.furnaces.set(key, { input: null, fuel: null, output: null, progress: 0, fuelRemaining: 0, smeltTicks: 0 });
+    let f = this.view!.furnaces.get(key);
+    if (!f) {
+      f = { input: null, fuel: null, output: null, progress: 0, fuelRemaining: 0, smeltTicks: 0 };
+      this.view!.furnaces.set(key, f);
+    }
     this.openFurnaceKey = key;
+    this.net?.send({ t: 'furnaceOpen', key });
     this.ui.showWindow('furnace');
   }
 
   private furnaceInsert(what: 'input' | 'fuel'): void {
-    const f = this.openFurnaceKey ? this.furnaces.get(this.openFurnaceKey) : null;
+    const key = this.openFurnaceKey;
+    if (!key) return;
+    const f = this.view!.furnaces.get(key);
     if (!f) return;
-    const inv = this.player.inventory;
+    const inv = this.primary.state.inventory;
     if (what === 'input') {
       const i = inv.findIndex(s => s && smeltable(s.id));
       if (i >= 0) {
         const s = inv[i]!;
-        if (f.input) addToInvLocal(inv, f.input.id, f.input.count);
+        if (f.input) addItemSafe(inv, f.input.id, f.input.count);
         f.input = { id: s.id, count: s.count };
         inv[i] = null;
       }
@@ -1050,33 +1595,41 @@ export class Game {
       const i = inv.findIndex(s => s && (s.id === B.COAL_ORE || s.id === B.CHARCOAL));
       if (i >= 0) {
         const s = inv[i]!;
-        if (f.fuel) addToInvLocal(inv, f.fuel.id, f.fuel.count);
+        if (f.fuel) addItemSafe(inv, f.fuel.id, f.fuel.count);
         f.fuel = { id: s.id, count: s.count };
         inv[i] = null;
       }
     }
+    this.net?.send({
+      t: 'furnaceSlot', key,
+      slot: what, item: what === 'input' ? f.input : f.fuel,
+    });
     this.uiRefresh = 1000;
   }
 
   private furnaceTake(): void {
-    const f = this.openFurnaceKey ? this.furnaces.get(this.openFurnaceKey) : null;
+    const key = this.openFurnaceKey;
+    if (!key) return;
+    const f = this.view!.furnaces.get(key);
     if (!f || !f.output) return;
-    addToInvLocal(this.player.inventory, f.output.id, f.output.count);
+    addItemSafe(this.primary.state.inventory, f.output.id, f.output.count);
     f.output = null;
+    this.net?.send({ t: 'furnaceSlot', key, slot: 'output', item: null });
     playSound('craft');
     this.uiRefresh = 1000;
   }
 
   // ------------------------------------------------------------------ save/load
   private doSave(): void {
-    const ok = saveGame(this.world, this.player, this.furnaces, {
-      npcs: this.npcSys.npcs,
+    const ok = saveGame(this.world, this.primary.state, this.view!.furnaces, {
+      npcs: this.npcs,
       crops: this.crops,
       quests: this.questState,
       achievements: [...this.achievements],
       stats: this.stats,
     });
-    this.ui.toast(ok ? 'Game saved' : 'Save failed (storage full?)', ok ? 'gold' : 'red');
+    if (ok) this.ui.stamp('SAVED');
+    else this.ui.toast('Save failed (storage full?)', 'red');
   }
 
   private async doLoad(): Promise<void> {
@@ -1084,27 +1637,47 @@ export class Game {
     if (!data) { this.ui.toast('No save found', 'red'); return; }
     this.stop();
     this.ui.closeWindows();
-    this.world = worldFromSave(data);
-    this.player = data.player;
-    if (this.player.mana === undefined) {
-      this.player.mana = 50; this.player.maxMana = 50;
-      this.player.spellIndex = 0; this.player.spellCooldown = 0;
+    const world = worldFromSave(data);
+    const lighting = new Lighting(world);
+    lighting.computeInitial();
+    const npcs = (data.npcs && data.npcs.length > 0) ? data.npcs : buildVillages(world, mulberry32(world.seed));
+
+    this.sim = new Simulation(world, lighting, npcs, {
+      onPlayerHit: (ps, dmg, kx, ky) => {
+        const lp = this.players.find(x => x.state === ps);
+        if (lp) this.damagePlayer(lp, dmg, kx, ky);
+      },
+      onBossSummoned: () => { /* the HUD announces the boss (see UI.refreshPlayer) */ },
+    });
+    this.view = this.sim;
+
+    const p0 = data.player;
+    if (p0.mana === undefined) {
+      p0.mana = 50; p0.maxMana = 50;
+      p0.spellIndex = 0; p0.spellCooldown = 0;
     }
-    this.furnaces = new Map(Object.entries(data.furnaces || {}));
-    this.npcSys.npcs = (data.npcs && data.npcs.length > 0) ? data.npcs : buildVillages(this.world, mulberry32(this.world.seed));
-    this.crops = data.crops ?? [];
+    p0.spawnX = p0.x; p0.spawnY = p0.y;
+    const lp = this.players[0];
+    lp.state = p0;
+    lp.interaction = new Interaction(world, lighting, this.interactionEvents(lp));
+    lp.dead = false;
+    lp.deadTicks = 0;
+    lp.fishing = null;
+    this.sim.addPlayer(p0);
+    this.sim.populate(110);
+    this.sim.crops.push(...(data.crops ?? []));
+    for (const [k, f] of Object.entries(data.furnaces || {})) this.sim.furnaces.set(k, f);
+
     this.questState = data.quests ?? { progress: {}, done: [] };
     this.achievements = new Set(data.achievements ?? []);
     this.stats = data.stats ?? { gathered: {}, crafted: 0, built: 0, kills: 0, bossesKilled: 0, biomes: [] };
-    this.lighting = new Lighting(this.world);
-    this.lighting.computeInitial();
+
     this.chunks.dispose();
-    this.chunks = new ChunkManager(this.scene, this.world, this.lighting, this.atlas);
-    this.chunks.buildInitial(this.player.x, this.player.y);
-    this.minimap = new Minimap(this.world);
-    this.mobs = new MobSystem();
-    this.mobs.populate(this.world, 110);
-    this.dead = false;
+    this.chunks = new ChunkManager(this.scene, world, lighting, this.atlas);
+    this.chunks.buildInitial(p0.x, p0.y);
+    this.minimap = new Minimap(world);
+    world.onReveal = (x, y) => this.minimap.updateTile(x, y);
+    world.recorder = (x, y) => this.minimap.updateTile(x, y);
     this.ui.hideDeath();
     this.ui.toast('Game loaded', 'gold');
     this.uiRefresh = 1000;
@@ -1116,37 +1689,38 @@ export class Game {
     const vw = window.innerWidth;
     // hidden tabs collapse the viewport: pixel mouse coords are meaningless
     // then — aim at the player so no stray world target can be produced.
-    if (vw <= 1) return this.player.x;
+    if (vw <= 1) return this.primary.state.x;
     const viewW = (this.camera.right - this.camera.left);
     return this.camera.left + (sx / vw) * viewW;
   }
   private screenToWorldY(sy: number): number {
     // three.js top > bottom; world y is the negation (y-down world)
     const vh = window.innerHeight;
-    if (vh <= 1) return this.player.y;
+    if (vh <= 1) return this.primary.state.y;
     const viewH = (this.camera.top - this.camera.bottom);
     return -(this.camera.top - (sy / vh) * viewH);
   }
 
-  private floatTextAtWorld(wx: number, wy: number, text: string, color: string): void {
+  private worldToScreen(wx: number, wy: number): { sx: number; sy: number } {
     const vw = Math.max(1, window.innerWidth), vh = Math.max(1, window.innerHeight);
     const sx = ((wx - this.camera.left) / (this.camera.right - this.camera.left)) * vw;
-    const sy = ((-(wy) - this.camera.bottom) / (this.camera.top - this.camera.bottom)) * vh;
-    if (!Number.isFinite(sx) || !Number.isFinite(sy)) return;
-    this.ui.floatText(sx, sy, text, color);
+    const sy = ((-wy - this.camera.bottom) / (this.camera.top - this.camera.bottom)) * vh;
+    return { sx: Number.isFinite(sx) ? sx : -9999, sy: Number.isFinite(sy) ? sy : -9999 };
+  }
+
+  private floatTextAtWorld(wx: number, wy: number, text: string, color: string, big = false): void {
+    const { sx, sy } = this.worldToScreen(wx, wy);
+    if (sx < -1000) return;
+    this.ui.floatText(sx, sy, text, color, big ? 'crit' : '');
   }
 }
 
 // small local helpers (kept here to avoid circular imports with interaction)
-import { addItem, countItem, removeItem, smeltRecipeFor, tickFurnace } from './interaction';
+import { addItem, countItem, removeItem, smeltRecipeFor, CRIT_CHANCE, CRIT_MULT } from './interaction';
 function addItemSafe(inv: PlayerState['inventory'], id: number, n: number): void { addItem(inv, id, n); }
 function countItemSafe(inv: PlayerState['inventory'], id: number): number { return countItem(inv, id); }
 function removeItemSafe(inv: PlayerState['inventory'], id: number, n: number): void { removeItem(inv, id, n); }
-function addToInvLocal(inv: PlayerState['inventory'], id: number, n: number): void { addItem(inv, id, n); }
-function countLocal(inv: PlayerState['inventory'], id: number): number { return countItem(inv, id); }
-function removeLocal(inv: PlayerState['inventory'], id: number, n: number): void { removeItem(inv, id, n); }
 function smeltable(id: number): boolean { return !!smeltRecipeFor(id); }
-function tickFurnaceLocal(f: FurnaceState): void { tickFurnace(f, 1); }
 function firstFree(inv: PlayerState['inventory'], a: number, b: number): number {
   for (let i = a; i < b; i++) if (!inv[i]) return i;
   return -1;

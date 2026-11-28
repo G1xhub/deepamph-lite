@@ -400,6 +400,17 @@ function painters(): Record<number, Painter> {
   };
   P[B.DOOR_CLOSED] = doorTile(false);
   P[B.DOOR_OPEN] = doorTile(true);
+  P[B.BED] = (ctx) => {
+    // wooden frame + red blanket + white pillow (side view, fills the cell)
+    ctx.clearRect(0, 0, ART, ART);
+    const R = (x: number, y: number, w: number, h: number, c: string) => { ctx.fillStyle = c; ctx.fillRect(x, y, w, h); };
+    R(1, 10, 14, 4, '#4e342e');            // base frame
+    R(1, 3, 2, 11, '#4e342e');             // headboard
+    R(2, 9, 12, 3, '#c62828');             // blanket
+    R(2, 9, 12, 1, '#e53935');             // blanket highlight
+    R(2, 7, 4, 2, '#eceff1');              // pillow
+    R(1, 14, 1, 1, '#3e2723'); R(14, 14, 1, 1, '#3e2723');  // feet
+  };
   P[B.WATER] = waterTile();
   P[B.VINE] = vineTile();
   P[B.MUSHROOM] = mushroomTile();
@@ -689,6 +700,25 @@ function mobPainters(): Record<string, MobPainter> {
     ctx.fillRect(5, 22, 3, 3); ctx.fillRect(14, 22, 3, 3); // legs
     ctx.fillRect(1, 13, 3, 3); // tail
   };
+  m.frostwolf = (ctx) => {
+    // icy snow-biome wolf: pale coat, frost-blue eyes and breath streaks
+    ctx.fillStyle = '#cfd8dc';
+    ctx.fillRect(4, 14, 14, 8); // body
+    ctx.fillRect(15, 9, 7, 7);  // head
+    ctx.fillStyle = '#90a4ae';
+    ctx.fillRect(15, 5, 2, 4); ctx.fillRect(19, 5, 2, 4); // ears
+    ctx.fillRect(21, 12, 2, 3); // snout
+    ctx.fillStyle = '#40c4ff'; ctx.fillRect(17, 11, 1, 1); // eye
+    ctx.fillStyle = '#b0bec5';
+    ctx.fillRect(5, 22, 3, 3); ctx.fillRect(14, 22, 3, 3); // legs
+    ctx.fillRect(1, 13, 3, 3); // tail
+    // back frost ridge
+    ctx.fillStyle = '#e1f5fe';
+    ctx.fillRect(6, 13, 3, 1); ctx.fillRect(11, 13, 3, 1);
+    // frost breath
+    ctx.fillStyle = rgbStr(185, 246, 255, 0.7);
+    ctx.fillRect(23, 13, 1, 1); ctx.fillRect(22, 14, 1, 1);
+  };
   m.bat = (ctx) => {
     ctx.fillStyle = '#4527a0';
     ctx.fillRect(9, 12, 6, 7); // body
@@ -783,6 +813,44 @@ function mobPainters(): Record<string, MobPainter> {
     ctx.fillRect(9, 15, 2, 2); ctx.fillRect(14, 15, 2, 2);
     ctx.fillStyle = rgbStr(255, 255, 255, 0.5);
     ctx.fillRect(6, 11, 3, 3);
+  };
+  m.wisp = (ctx) => {
+    // luminous cave spirit: layered cyan orb with drifting tail wisps
+    ctx.fillStyle = rgbStr(128, 222, 234, 0.3);
+    ctx.beginPath(); ctx.arc(12, 15, 8, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = rgbStr(77, 208, 225, 0.55);
+    ctx.beginPath(); ctx.arc(12, 15, 5.5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#18ffff';
+    ctx.beginPath(); ctx.arc(12, 14, 3.5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#e0f7fa';
+    ctx.beginPath(); ctx.arc(11, 13, 1.5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = rgbStr(77, 208, 225, 0.5);
+    ctx.beginPath(); ctx.arc(5, 21, 2, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(19, 22, 1.5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(17, 7, 1.5, 0, Math.PI * 2); ctx.fill();
+    // eyes
+    ctx.fillStyle = '#263238';
+    ctx.fillRect(10, 13, 1, 1); ctx.fillRect(13, 13, 1, 1);
+  };
+  m.gargoyle = (ctx) => {
+    // winged stone demon of the nether
+    ctx.fillStyle = '#5d4037';
+    ctx.beginPath();
+    ctx.moveTo(8, 14); ctx.lineTo(0, 9); ctx.lineTo(3, 16); ctx.lineTo(0, 21); ctx.lineTo(9, 20);
+    ctx.moveTo(16, 14); ctx.lineTo(24, 9); ctx.lineTo(21, 16); ctx.lineTo(24, 21); ctx.lineTo(15, 20);
+    ctx.fill();
+    ctx.fillStyle = '#757575';
+    ctx.fillRect(8, 13, 8, 8);  // torso
+    ctx.fillRect(9, 8, 6, 5);   // head
+    ctx.fillStyle = '#616161';
+    ctx.fillRect(8, 18, 3, 5); ctx.fillRect(13, 18, 3, 5); // legs
+    ctx.fillRect(5, 14, 3, 6); ctx.fillRect(16, 14, 3, 6); // arms
+    ctx.fillStyle = '#424242';
+    ctx.fillRect(8, 5, 2, 3); ctx.fillRect(14, 5, 2, 3);   // horns
+    ctx.fillStyle = '#ff5252';
+    ctx.fillRect(10, 10, 2, 1); ctx.fillRect(12, 10, 2, 1); // eyes
+    ctx.fillStyle = '#3e2723';
+    ctx.fillRect(10, 12, 4, 1);                             // mouth
   };
   return m;
 }
@@ -921,6 +989,33 @@ function bossPainters(): Record<string, (ctx: CanvasRenderingContext2D) => void>
     R(22, 19, 1, 1, '#ffffff'); R(27, 19, 1, 1, '#ffffff');
     R(22, 24, 6, 2, '#0d1a0d');                                // mouth
   };
+  m.nether_titan = (ctx) => {
+    const R = (x: number, y: number, w: number, h: number, c: string) => { ctx.fillStyle = c; ctx.fillRect(x, y, w, h); };
+    const O = (x: number, y: number, w: number, h: number, c: string) => { R(x - 1, y - 1, w + 2, h + 2, '#1a0508'); R(x, y, w, h, c); };
+    const rock = '#4e342e', rockHi = '#6d4c41', rockSh = '#3e2723';
+    const fire = '#ff5722', fireHi = '#ffab40';
+    // legs
+    O(8, 36, 12, 11, rockSh); O(28, 36, 12, 11, rockSh);
+    // arms
+    O(0, 12, 10, 22, rockSh); O(38, 12, 10, 22, rockSh);
+    O(0, 31, 11, 9, rock); O(37, 31, 11, 9, rock);             // fists
+    // torso
+    O(10, 10, 28, 28, rock);
+    R(12, 12, 10, 3, rockHi); R(30, 32, 6, 4, rockSh);
+    // magma cracks
+    R(14, 24, 20, 2, fire); R(18, 18, 2, 8, fire); R(28, 20, 2, 6, fire);
+    R(16, 23, 3, 2, fireHi); R(22, 23, 3, 2, fireHi);
+    // head
+    O(15, 0, 18, 11, rock);
+    R(17, 2, 14, 2, rockHi);
+    // horns
+    O(10, 0, 4, 7, rockSh); O(34, 0, 4, 7, rockSh);
+    // eyes
+    R(18, 5, 4, 3, fireHi); R(26, 5, 4, 3, fireHi);
+    R(19, 6, 2, 1, '#fff8e1'); R(27, 6, 2, 1, '#fff8e1');
+    // mouth
+    R(20, 10, 8, 2, '#1a0508');
+  };
   return m;
 }
 
@@ -1033,6 +1128,15 @@ function cropPainter(type: number, stage: number): Painter {
   };
 }
 
+/** Soft radial white glow, tinted via vertex colors when drawn. */
+function glowPainter(ctx: CanvasRenderingContext2D): void {
+  const grad = ctx.createRadialGradient(8, 8, 1, 8, 8, 8);
+  grad.addColorStop(0, 'rgba(255,255,255,1)');
+  grad.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, ART, ART);
+}
+
 // ---------- atlas assembly ----------
 export interface Atlas {
   texture: THREE.CanvasTexture;
@@ -1047,6 +1151,8 @@ export interface Atlas {
   bossUV(type: string): [number, number, number, number];
   npcUV(type: string): [number, number, number, number];
   cropUV(type: number, stage: number): [number, number, number, number];
+  /** soft radial white glow sprite, tint via vertex colors (mob halos) */
+  glowUV: [number, number, number, number];
   iconURL(id: number): string;
 }
 
@@ -1170,6 +1276,8 @@ export function buildAtlas(): Atlas {
     paintCell(iconPainters[id], id * 977);
     cellById.set(id, cellIndex - 1);
   }
+  // soft radial white glow sprite, tinted via vertex colors (mob halos)
+  const glowCell = paintCell(glowPainter, 0);
 
   function cellUV(c: number): [number, number, number, number] {
     const col = c % COLS, row = Math.floor(c / COLS);
@@ -1293,6 +1401,7 @@ export function buildAtlas(): Atlas {
     cropUV(type: number, stage: number): [number, number, number, number] {
       return cropUVs.get(`${type}:${stage}`) ?? cropUVs.get(`${B.WHEAT}:0`)!;
     },
+    glowUV: cellUV(glowCell),
     playerUVs,
     playerUV: playerUVs[0],
     iconURL(id: number): string {
